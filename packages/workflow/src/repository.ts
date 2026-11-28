@@ -372,8 +372,11 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
    *  each under its owner's credentials. */
   listAllTrackedSeasonStates(): Promise<TrackedSeasonState[]>;
   listEpisodeStates(trackedSeasonId: string, scope?: ScopeArg): Promise<EpisodeState[]>;
+  /** Append a derived feed event without rewriting the run or its episode state. */
+  appendWorkflowNotification(notification: NotificationEvent): Promise<boolean>;
   /** Most-recent-first notification feed for the (account, storage) scope. */
   listNotifications(input?: {
+    groupScheduled?: boolean;
     limit?: number;
     accountId?: string;
     connectedStorageId?: string | null;
@@ -1652,7 +1655,15 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     return cloneWorkflowValue(out);
   }
 
+  async appendWorkflowNotification(notification: NotificationEvent): Promise<boolean> {
+    const snapshot = this.workflowRuns.get(notification.workflowRunId);
+    if (!snapshot || snapshot.notifications.some((item) => item.id === notification.id)) return false;
+    snapshot.notifications.push(cloneWorkflowValue(notification));
+    return true;
+  }
+
   async listNotifications(input?: {
+    groupScheduled?: boolean;
     limit?: number;
     accountId?: string;
     connectedStorageId?: string | null;
@@ -1670,7 +1681,10 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       .filter((notification) => isUserVisibleNotificationKind(notification.kind))
       .filter((notification) => since === undefined || notification.createdAt >= since);
     all.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
-    return all.slice(0, input?.limit ?? 100);
+    const feed = input?.groupScheduled
+      ? all.filter((item) => item.trigger !== "scheduled" || item.kind === "daily_digest")
+      : all;
+    return feed.slice(0, input?.limit ?? 100);
   }
 
   async listRecentNotificationsWithAccount(input?: {

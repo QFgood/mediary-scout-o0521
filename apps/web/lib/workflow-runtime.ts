@@ -36,8 +36,7 @@ import {
   isFreeLlmPreset,
   isBlankEnvValue,
   llmConfigError,
-  formatDailyDigestPushText,
-  scheduledDigestItems,
+  summarizePatrolAcquisitions,
   getTrackedSeasonStatusView,
   importForeignWorkAsMovie,
   assertWorkflowAgentAdapterPolicy,
@@ -74,7 +73,6 @@ import {
   parsePan123Uid,
   generateGuangYaDeviceId,
   GuangYaClient,
-  isRunOrItsSeasonRecord,
   type QueueClaimOptions,
   type ResolveAccountWorkerContext,
   hashPassword,
@@ -1111,7 +1109,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     ...claimOption,
   });
   if (type2.status !== "idle") {
-    await pushNotificationsSince(repository, startedAt, { workflowRunId: type2.workflowRunId });
+    await pushNotificationsSince(repository, startedAt, new Set([type2.workflowRunId]));
     return type2;
   }
   const series = await runQueuedSeriesInitialization({
@@ -1133,7 +1131,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     ...claimOption,
   });
   if (series.status !== "idle") {
-    await pushNotificationsSince(repository, startedAt, { workflowRunId: series.workflowRunId });
+    await pushNotificationsSince(repository, startedAt, new Set([series.workflowRunId]));
     return series;
   }
   const movie = await runQueuedMovieAcquisition({
@@ -1154,7 +1152,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     ...claimOption,
   });
   if (movie.status !== "idle") {
-    await pushNotificationsSince(repository, startedAt, { workflowRunId: movie.workflowRunId });
+    await pushNotificationsSince(repository, startedAt, new Set([movie.workflowRunId]));
     return movie;
   }
   const replace = await runQueuedReplaceRequest({
@@ -1179,7 +1177,7 @@ async function runNextQueuedWorkflowNow(claim: QueueClaimOptions | undefined) {
     ...syncOption(),
   });
   if (replace.status !== "idle") {
-    await pushNotificationsSince(repository, startedAt, { workflowRunId: replace.workflowRunId });
+    await pushNotificationsSince(repository, startedAt, new Set([replace.workflowRunId]));
     return replace;
   }
   // Leftover staging heals itself. No notification and no push — llmConfig is
@@ -1649,13 +1647,10 @@ export async function reserveCandidate(
 async function pushNotificationsSince(
   targetRepository: WorkflowRepository,
   sinceIso: string,
-  /** The sweep always sends its digest; a queue drain (a patrol-queued replace run)
-   *  skips one that would only say nothing changed (see scheduledDigestItems).
-   *  `workflowRunId`: push only that run's notifications (its own record or its
-   *  per-season ones). A queued run passes its own id, since other runs going beside
-   *  it write notifications in the same window and each pushes its own when it finishes. */
-  opts: { sweep?: boolean; workflowRunId?: string } = {},
+  // Bound the selection to this sweep or queued run, even when other work finishes in parallel.
+  workflowRunIds: ReadonlySet<string>,
 ): Promise<void> {
+  if (workflowRunIds.size === 0) return;
   try {
     // Cross-account: the drain/sweep may have completed runs for several accounts.
     // Each notification is tagged with its owning account so it goes to THAT
@@ -1670,7 +1665,9 @@ async function pushNotificationsSince(
       })
     ).filter(
       (entry) =>
-        opts.workflowRunId === undefined || isRunOrItsSeasonRecord(entry.notification.workflowRunId, opts.workflowRunId),
+        entry.notification.kind !== "daily_digest" &&
+        (workflowRunIds.has(entry.notification.workflowRunId) ||
+          workflowRunIds.has(entry.notification.workflowRunId.replace(/_s\d+$/, ""))),
     );
     if (recent.length === 0) {
       return;
@@ -1695,7 +1692,7 @@ async function pushNotificationsSince(
       const notifications = entries.map((entry) => entry.notification);
       // A scheduled sweep touches many shows; collapse this account's into ONE
       // digest. User-triggered events stay per-resource — each its own message.
-      const scheduled = scheduledDigestItems(notifications, { skipIfOnlyRoutine: opts.sweep !== true });
+      const body = summarizePatrolAcquisitions(notifications);
       const individual = notifications.filter((notification) => notification.trigger !== "scheduled");
 
       for (const notification of individual) {
@@ -1709,18 +1706,21 @@ async function pushNotificationsSince(
         }
       }
 
-      if (scheduled.length > 0) {
+      if (body) {
+        const parent = notifications.find((item) => item.trigger === "scheduled")!;
         const digest: NotificationEvent = {
           id: `digest_${accountId}_${sinceIso}`,
-          workflowRunId: scheduled[0]!.workflowRunId,
+          workflowRunId: parent.workflowRunId,
           kind: "daily_digest",
           title: "每日巡检",
-          body: formatDailyDigestPushText(scheduled, { sourceLabelById: sourceLabels }),
+          body,
           createdAt: new Date().toISOString(),
           trigger: "scheduled",
         };
         try {
-          await sendPushNotifications({ repository: settings, notification: digest });
+          if (await targetRepository.appendWorkflowNotification(digest)) {
+            await sendPushNotifications({ repository: settings, notification: digest });
+          }
         } catch (error) {
           console.error(
             `[media-track] digest push failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -2061,6 +2061,7 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
       },
       ...(sync ? { syncSeasonMetadata: sync } : {}),
     });
+    const completedRunIds = new Set(result.flatMap((outcome) => "workflowRunId" in outcome ? [outcome.workflowRunId] : []));
     // Release this call's slots (as on a failure) and do not stamp a completed sweep,
     // so the new version patrols the rest today. Seasons that did run are only re-checked.
     const stopForUpdate = async () => {
@@ -2070,7 +2071,7 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
           JSON.stringify({ date: claimDate, slots: priorClaims }),
         );
       }
-      await pushNotificationsSince(repository, startedAt, { sweep: true });
+      await pushNotificationsSince(repository, startedAt, completedRunIds);
       return { skipped: "update_in_progress" as const, outcomes: result };
     };
     if (heldBack) return await stopForUpdate();
@@ -2091,7 +2092,7 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
     // checks: either way the new version should run today's sweep, so do not mark it done.
     if (heldBack || !mayStartRun()) return await stopForUpdate();
     await repository.setSetting(LAST_SWEEP_COMPLETED_AT_SETTING_KEY, new Date().toISOString());
-    await pushNotificationsSince(repository, startedAt, { sweep: true });
+    await pushNotificationsSince(repository, startedAt, completedRunIds);
     return { outcomes: result };
   } catch (error) {
     // The sweep failed before completing — release THIS call's claims (keep the
