@@ -59,26 +59,26 @@ function recoveryCategoryDirectoryIds(
   return shelves.filter((id): id is string => typeof id === "string" && id.length > 0);
 }
 
+interface QueuedStagingRecoveryInput extends AccountWorkerContext {
+  repository: WorkflowRepository;
+  resourceProvider: ResourceProvider;
+  storage: StorageExecutor;
+  model: LanguageModel;
+  now?: () => string;
+  resolveAccountContext?: ResolveAccountWorkerContext;
+  onAuthErrorFreeze?: (storageId: string, reason: string) => Promise<void>;
+  mayStartRun?: MayStartRun;
+  /** Paces the drive calls made before the agent starts. Tests pass a fake one. */
+  clock?: DriveClock;
+  /** The worker's drive filter and claim callback when queued runs go side by side. */
+  claim?: QueueClaimOptions;
+}
+
 /**
  * Claim one queued staging_recovery and run it through the normal TV path with
  * the leftover dir as staging. No notification, no push (the caller must not push).
  */
-export async function runQueuedStagingRecovery(
-  input: AccountWorkerContext & {
-    repository: WorkflowRepository;
-    resourceProvider: ResourceProvider;
-    storage: StorageExecutor;
-    model: LanguageModel;
-    now?: () => string;
-    resolveAccountContext?: ResolveAccountWorkerContext;
-    onAuthErrorFreeze?: (storageId: string, reason: string) => Promise<void>;
-    mayStartRun?: MayStartRun;
-    /** Paces the drive calls made before the agent starts. Tests pass a fake one. */
-    clock?: DriveClock;
-    /** The worker's drive filter and claim callback when queued runs go side by side. */
-    claim?: QueueClaimOptions;
-  },
-): Promise<QueuedType2WorkerResult> {
+export async function runQueuedStagingRecovery(input: QueuedStagingRecoveryInput): Promise<QueuedType2WorkerResult> {
   const now = input.now ?? (() => new Date().toISOString());
   if (input.mayStartRun && !input.mayStartRun()) return { status: "idle" };
   const claimed = await claimNextQueuedRun(input.repository, "staging_recovery", now(), input.claim);

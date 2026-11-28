@@ -84,6 +84,12 @@ export function storageParentForTitle(
   return storageParentDirectoryId;
 }
 
+interface WorkerDependencies extends AccountWorkerContext {
+  storage: StorageExecutor;
+  resourceProvider: ResourceProvider;
+  model: LanguageModel;
+}
+
 /**
  * Merge the per-account worker context (resolved from the run's owner) over the
  * globally-passed deps. Per-account fields (115 storage + landing CIDs) win;
@@ -93,11 +99,7 @@ export async function resolveWorkerDeps(
   resolve: ResolveAccountWorkerContext | undefined,
   accountId: string,
   connectedStorageId: string | null,
-  base: AccountWorkerContext & {
-    storage: StorageExecutor;
-    resourceProvider: ResourceProvider;
-    model: LanguageModel;
-  },
+  base: WorkerDependencies,
 ): Promise<{
   storage: StorageExecutor;
   resourceProvider: ResourceProvider;

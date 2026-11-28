@@ -4,7 +4,7 @@ productName: Mediary Scout
 # Hoisted monorepo: electron lives in the ROOT node_modules, so electron-builder
 # can't infer the version from apps/desktop/node_modules. Keep in sync with the
 # root package-lock's electron version.
-electronVersion: 33.4.11
+electronVersion: 42.11.18
 
 directories:
   output: dist-app

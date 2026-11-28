@@ -19,40 +19,44 @@
     "node": ">=22.13.0"
   },
   "devDependencies": {
-    "@next/eslint-plugin-next": "^16.2.9",
+    "@next/eslint-plugin-next": "^16.4.6",
     "@types/node": "^22.12.0",
     "@types/qrcode": "^1.5.6",
     "@types/react": "^19.2.17",
     "@types/react-dom": "^19.2.3",
-    "eslint": "^10.5.0",
+    "eslint": "^10.16.0",
     "playwright": "^1.60.0",
     "typescript": "^5.9.0",
-    "typescript-eslint": "^8.61.1",
-    "vitest": "^4.0.0",
+    "typescript-eslint": "^8.74.0",
+    "vitest": "^4.1.12",
     "yaml": "^2.9.0"
   },
   "dependencies": {
-    "@ai-sdk/openai-compatible": "^2.0.48",
+    "@ai-sdk/openai-compatible": "^2.0.96",
     "@waffo/pancake-ts": "0.25.0",
-    "ai": "^6.0.201",
+    "ai": "^6.0.339",
     "lucide-react": "^1.17.0",
-    "next": "^16.2.9",
+    "next": "^16.4.6",
     "qrcode": "^1.5.4",
     "react": "^19.2.7",
     "react-dom": "^19.2.7",
-    "zod": "^4.4.3"
+    "zod": "^4.6.7"
   },
   "overrides": {
-    "postcss": "^8.5.10"
+    "postcss": "^8.5.34",
+    "sharp": "^0.35.5",
+    "ip-address": "^10.7.7",
+    "baseline-browser-mapping": "^2.11.40",
+    "brace-expansion@^5": "^5.0.12"
   },
   "allowScripts": {
-    "@electron/rebuild@3.7.2": true,
-    "@electron/rebuild@3.6.1": true,
     "better-sqlite3@12.11.1": true,
-    "electron@33.4.11": true,
-    "electron-builder@25.1.8": true,
     "fsevents@2.3.3": true,
     "fsevents@2.3.2": true,
-    "sharp@0.34.5": true
+    "@electron/rebuild@4.2.1": true,
+    "electron@42.11.18": true,
+    "electron-builder@26.18.0": true,
+    "electron-winstaller@5.4.0": true,
+    "sharp@0.35.5": true
   }
 }
