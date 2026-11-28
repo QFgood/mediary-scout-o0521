@@ -23,7 +23,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  ELECTRON_VERSION: "33.4.11"
+  ELECTRON_VERSION: "42.11.18"
 
 jobs:
   # Seconds, before the 30-minute builds: the tag must be a release tag and its
@@ -263,7 +263,7 @@ jobs:
         run: |
           $bsqDir = "apps/web/.next/standalone/node_modules/better-sqlite3"
           $bsqVersion = (Get-Content "$bsqDir/package.json" | ConvertFrom-Json).version
-          $abiMap = @{ "33.4.11" = 130 }
+          $abiMap = @{ "42.11.18" = 146 }
           $abi = $abiMap[$env:ELECTRON_VERSION]
           if (-not $abi) { throw "No ABI mapping for Electron $env:ELECTRON_VERSION — update the abiMap" }
           $url = "https://github.com/WiseLibs/better-sqlite3/releases/download/v$bsqVersion/better-sqlite3-v$bsqVersion-electron-v$abi-win32-x64.tar.gz"

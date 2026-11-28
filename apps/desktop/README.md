@@ -59,7 +59,7 @@ reported success without actually replacing the binary; do not rely on it):
 ```bash
 # Electron 33 = ABI 130. Keep -t in sync with electronVersion in electron-builder.yml.
 cd apps/web/.next/standalone/node_modules/better-sqlite3
-npx prebuild-install -r electron -t 33.4.11
+npx prebuild-install -r electron -t 42.11.18
 cd -
 ```
 

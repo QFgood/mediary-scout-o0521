@@ -183,25 +183,25 @@ async function releaseAfterFailure(input: {
 
 type UserRequest = NonNullable<RunAcquisitionV2Request["userRequest"]>;
 
-export async function runQueuedReplaceRequest(
-  input: AccountWorkerContext & {
-    repository: WorkflowRepository;
-    resourceProvider: ResourceProvider;
-    storage: StorageExecutor;
-    model: LanguageModel;
-    storageParentDirectoryId: string;
-    moviesParentDirectoryId: string;
-    /** TMDB refresh of aired/total counts. A work with 待换 episodes is skipped by
-     *  the patrol, where the sync normally happens — so this run does it instead. */
-    syncSeasonMetadata?: SeasonMetadataSync;
-    now?: () => string;
-    resolveAccountContext?: ResolveAccountWorkerContext;
-    onAuthErrorFreeze?: (storageId: string, reason: string) => Promise<void>;
-    mayStartRun?: MayStartRun;
-    /** The worker's drive filter and claim callback when queued runs go side by side. */
-    claim?: QueueClaimOptions;
-  },
-): Promise<QueuedType2WorkerResult> {
+interface QueuedReplaceRequestInput extends AccountWorkerContext {
+  repository: WorkflowRepository;
+  resourceProvider: ResourceProvider;
+  storage: StorageExecutor;
+  model: LanguageModel;
+  storageParentDirectoryId: string;
+  moviesParentDirectoryId: string;
+  /** TMDB refresh of aired/total counts. A work with 待换 episodes is skipped by
+   *  the patrol, where the sync normally happens — so this run does it instead. */
+  syncSeasonMetadata?: SeasonMetadataSync;
+  now?: () => string;
+  resolveAccountContext?: ResolveAccountWorkerContext;
+  onAuthErrorFreeze?: (storageId: string, reason: string) => Promise<void>;
+  mayStartRun?: MayStartRun;
+  /** The worker's drive filter and claim callback when queued runs go side by side. */
+  claim?: QueueClaimOptions;
+}
+
+export async function runQueuedReplaceRequest(input: QueuedReplaceRequestInput): Promise<QueuedType2WorkerResult> {
   const now = input.now ?? (() => new Date().toISOString());
   const repository = input.repository;
   if (input.mayStartRun && !input.mayStartRun()) return { status: "idle" };
