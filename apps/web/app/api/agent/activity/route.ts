@@ -12,7 +12,7 @@ export async function GET(request: NextRequest) {
   }
   const accountId = await getOwnerAccountId();
   const url = new URL(request.url);
-  const limit = Math.min(Number(url.searchParams.get("limit")) || 20, 100);
+  const limit = Math.min(Math.max(Math.trunc(Number(url.searchParams.get("limit")) || 20), 1), 100);
 
   const repository = getWorkflowRepository();
   const activeRuns = (await repository.listActiveWorkflowRuns(accountId)).filter((snapshot) =>
@@ -21,6 +21,7 @@ export async function GET(request: NextRequest) {
   const notifications = await repository.listNotifications({
     accountId,
     since: notificationWindowSince(),
+    groupScheduled: true,
     limit,
   });
 

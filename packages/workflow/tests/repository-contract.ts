@@ -2039,6 +2039,27 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
         expect(got.map((n) => n.id)).toEqual(["notification_1"]);
       });
 
+      it("stores a patrol digest once and filters individual scheduled rows before limiting the feed", async () => {
+        const repo = await fresh();
+        const base = workflowPersistenceFixture();
+        const manual = base.notifications[0]!;
+        const scheduled = {
+          ...manual, id: "scheduled_detail", trigger: "scheduled" as const,
+          createdAt: "2026-11-28T10:02:00.000Z",
+        };
+        const digest = {
+          ...scheduled, id: "patrol_digest", kind: "daily_digest",
+          createdAt: "2026-11-28T10:01:00.000Z",
+        };
+        await repo.saveWorkflowRunSnapshot({ ...base, notifications: [manual, scheduled] });
+        expect(await repo.appendWorkflowNotification(digest)).toBe(true);
+        expect(await repo.appendWorkflowNotification(digest)).toBe(false);
+        expect((await repo.listNotifications({ groupScheduled: true, limit: 1 })).map((entry) => entry.id))
+          .toEqual([digest.id]);
+        expect((await repo.listNotifications()).map((entry) => entry.id)).toContain(scheduled.id);
+        expect((await repo.listNotifications({ groupScheduled: true })).map((entry) => entry.id)).toContain(manual.id);
+      });
+
       it("listNotifications applies a future `since` cutoff (returns []) and a scope mismatch (returns [])", async () => {
         const repo = await fresh();
         await repo.saveWorkflowRunSnapshot({

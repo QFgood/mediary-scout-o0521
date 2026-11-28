@@ -1290,7 +1290,18 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     });
   }
 
+  async appendWorkflowNotification(notification: NotificationEvent): Promise<boolean> {
+    const result = this.db.prepare(
+      "INSERT INTO notifications (id, workflow_run_id, ordinal, payload) " +
+        "SELECT ?, wr.id, (SELECT COALESCE(MAX(n.ordinal), -1) + 1 FROM notifications n " +
+        "WHERE n.workflow_run_id = wr.id), ? FROM workflow_runs wr WHERE wr.id = ? " +
+        "ON CONFLICT (id) DO NOTHING",
+    ).run(notification.id, JSON.stringify(notification), notification.workflowRunId);
+    return result.changes === 1;
+  }
+
   async listNotifications(input?: {
+    groupScheduled?: boolean;
     limit?: number;
     accountId?: string;
     connectedStorageId?: string | null;
@@ -1322,7 +1333,10 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       .map((row) => JSON.parse(row.payload) as NotificationEvent)
       .filter((notification) => isUserVisibleNotificationKind(notification.kind));
     all.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
-    return all.slice(0, input?.limit ?? 100);
+    const feed = input?.groupScheduled
+      ? all.filter((item) => item.trigger !== "scheduled" || item.kind === "daily_digest")
+      : all;
+    return feed.slice(0, input?.limit ?? 100);
   }
 
   async listRecentNotificationsWithAccount(input?: {

@@ -12,6 +12,7 @@ import {
   formatReportPushText,
   landedSize,
   scheduledDigestItems,
+  summarizePatrolAcquisitions,
   stampReplaceNotification,
   type EpisodeState,
   type NotificationEvent,
@@ -324,6 +325,26 @@ describe("formatReportPushText", () => {
 
   it("omits the size line when size facts are absent (never a bare 🎞)", () => {
     expect(formatReportPushText(buildMovieReport("奥本海默"))).not.toContain("🎞");
+  });
+});
+
+describe("summarizePatrolAcquisitions", () => {
+  const acquired = (titleName: string, episodes: string[]) => scheduledNotification({
+    titleName, seasonLabel: "第 1 季", kind: "episodes_restored", newlyObtained: episodes, realMissing: ["E05"],
+  });
+
+  it("merges titles and lists only unique episodes actually obtained during the patrol", () => {
+    const first = acquired("诛仙", ["E17", "E16"]);
+    const second = acquired("牧神记", ["E110"]);
+    const duplicate = acquired("诛仙", ["E17"]);
+    const manual = { ...acquired("手动作品", ["E01"]), trigger: "user" as const };
+    expect(summarizePatrolAcquisitions([first, second, duplicate, manual])).toBe(
+      ["诛仙 第 1 季：E16、E17", "牧神记 第 1 季：E110"].join("\n"),
+    );
+  });
+
+  it("returns no digest for a report with unchanged episode state", () => {
+    expect(summarizePatrolAcquisitions([acquired("未更新", [])])).toBe("");
   });
 });
 

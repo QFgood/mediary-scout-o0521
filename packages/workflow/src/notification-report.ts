@@ -354,6 +354,24 @@ export function scheduledDigestItems(
   return scheduled;
 }
 
+/** One line per work and season, containing only media landed by this patrol. */
+export function summarizePatrolAcquisitions(notifications: NotificationEvent[]): string {
+  const titles = new Map<string, { label: string; episodes: Set<string>; movie: boolean }>();
+  for (const { report, trigger } of notifications) {
+    if (trigger !== "scheduled" || !report) continue;
+    const movie = report.status === "acquired";
+    if (!movie && report.newlyObtained.length === 0) continue;
+    const label = report.seasonLabel ? `${report.titleName} ${report.seasonLabel}` : report.titleName;
+    const key = JSON.stringify([report.mediaType, report.tmdbId, report.anilistId, label]);
+    const entry = titles.get(key) ?? { label, episodes: new Set<string>(), movie };
+    for (const episode of report.newlyObtained) entry.episodes.add(episode);
+    titles.set(key, entry);
+  }
+  return [...titles.values()].map(({ label, episodes, movie }) =>
+    `${label}：${movie ? "已获取" : [...episodes].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).join("、")}`
+  ).join("\n");
+}
+
 /** Title metadata for richer pushes (poster image + tap-through link). */
 export interface NotificationTitleMeta {
   posterPath?: string | null;
