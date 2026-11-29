@@ -35,6 +35,10 @@ skill 用 `curl` 和 `jq` 调接口。Git Bash 不带 `jq`，Windows 上先装�
 
 之后直接跟 agent 说「帮我找进击的巨人第二季」「蜘蛛侠下好了吗」「把画质改成 high」就行。能说哪些话见 [`skills/mediary-scout/SKILL.md`](../skills/mediary-scout/SKILL.md)。
 
+## Homelab 局域网直连
+
+Docker 单用户部署可在 `.env` 设置 `MEDIA_TRACK_AGENT_LAN_IP=192.168.1.100`（替换为 Docker 主机实际的内网 IPv4）。Compose 会将 Web 发布端口绑定在该地址上。重新部署后，在 Homelab 输入 `192.168.1.100:3004`（替换成实际 Web 端口）即可。此模式只允许直连局域网使用媒体库、活动、搜索、获取和巡检接口。请确保防火墙仅向局域网开放该端口，公网入口继续使用现有验证。多用户模式和设置接口仍要求 Agent Token。
+
 ## 接口
 
 | 方法 | 路径 | 作用 |
@@ -47,7 +51,7 @@ skill 用 `curl` 和 `jq` 调接口。Git Bash 不带 `jq`，Windows 上先装�
 | `GET` | `/api/agent/library` | 在追的作品和缺的集 |
 | `GET` | `/api/agent/activity` | 正在跑的任务和最近的通知 |
 
-全部要带 `Authorization: Bearer <token>`。没配 token 时这些接口返回 404（等于不存在）；token 不对或没带返回 401。
+除上述局域网模式允许的接口外，请求要带 `Authorization: Bearer <token>`。没配 token 时这些接口返回 404（等于不存在）；token 不对或没带返回 401。
 
 需要先选片的客户端可调用搜索接口并展示返回的 `items`，其中 `posterPath` 是 TMDB 海报路径，缺少海报时为 `null`。用户确认后，向获取接口提交选中的 `tmdbId`、`type` 和需要的 `season`。
 
