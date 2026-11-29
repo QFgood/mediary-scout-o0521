@@ -93,6 +93,7 @@ services:
       # queue (获取 stuck "排队", category dirs never provisioned). Must be vercel-ai.
       MEDIA_TRACK_AGENT_ADAPTER: vercel-ai
       MEDIA_TRACK_DEMO_SEED: "0"
+      MEDIA_TRACK_AGENT_LAN_IP: ${MEDIA_TRACK_AGENT_LAN_IP:-}
       # 隧道 token 也给 web:设置页「远程访问」用它作实例身份，向 Mediary Connect
       # 报到查状态(仅发 Bearer 头做存活探针,不回传任何端点信息)。不传的话已开通
       # 的实例会把自己显示成「未开通」。cloudflared 那边同样需要它,两处读同一个
@@ -112,7 +113,7 @@ services:
       - updater-state:/updater-state:ro
     # Host port configurable (WEB_PORT) in case 3000 is taken on the host.
     ports:
-      - "${WEB_PORT:-3000}:3000"
+      - "${MEDIA_TRACK_AGENT_LAN_IP:+${MEDIA_TRACK_AGENT_LAN_IP:-}:}${WEB_PORT:-3000}:3000"
     # Probes /api/health, which reads the DB through the app's real query path —
     # so `docker ps` shows "unhealthy" if the app can't reach postgres (e.g. the
     # 2026-07-21 wedge), not just when the process dies. Runs inside the container
