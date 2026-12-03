@@ -333,3 +333,34 @@ describe("buildNotifyMessage — rich per-channel push payload (L2)", () => {
     expect(msg.title).toBe("热辣滚烫 第 1 季");
   });
 });
+
+describe("ntfy publisher", () => {
+  it("sends an authenticated Unicode title, warning priority and text payload", async () => {
+    const requests: RecordedRequest[] = [];
+    const channels = createNotifyChannelsFromEnv({
+      MEDIA_TRACK_NTFY_URL: "http://nas:8080/",
+      MEDIA_TRACK_NTFY_TOKEN: "tk_publisher",
+    }, recordingFetch(requests));
+    const result = await dispatchNotifications({
+      channels,
+      notifications: [{
+        id: "notice", workflowRunId: "flow", kind: "missing", title: "巡影缺集", body: "缺少第一集",
+        createdAt: "2026-12-03T00:00:00Z",
+      }, {
+        id: "success", workflowRunId: "flow", kind: "acquired", title: "New movie", body: "Added",
+        createdAt: "2026-12-03T00:00:00Z",
+      }],
+    });
+    expect(result).toEqual({ sent: 2, failures: [] });
+    expect(requests[0]).toEqual({
+      url: "http://nas:8080/mediary-scout", method: "POST", body: "缺少第一集",
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        Authorization: "Bearer tk_publisher",
+        Title: `=?UTF-8?B?${Buffer.from("巡影缺集").toString("base64")}?=`,
+        Priority: "4",
+      },
+    });
+    expect(requests[1]?.headers.Priority).toBe("3");
+  });
+});

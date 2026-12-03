@@ -440,6 +440,11 @@ export async function savePushSettingsAction(
     const repository = getWorkflowRepository();
     const accountId = await getCurrentAccountId();
 
+    if (["ntfyUrl", "ntfyTopic", "ntfyToken"].some((key) => settings[key]?.trim())) {
+      const { writeAgentConfig } = await import("../lib/agent-api/config-io");
+      const result = await writeAgentConfig(accountId, { push: { ntfy: ntfyFormInput(settings) } });
+      if (!result.ok) return { success: false, message: result.message };
+    }
     const keys = ["bark", "serverchan", "wecom", "webhook"];
     for (const key of keys) {
       const value = settings[key]?.trim();
@@ -458,7 +463,7 @@ export async function savePushSettingsAction(
   }
 }
 
-const PUSH_CHANNEL_KEYS = ["bark", "serverchan", "wecom", "webhook"] as const;
+const PUSH_CHANNEL_KEYS = ["bark", "serverchan", "wecom", "webhook", "ntfy"] as const;
 
 /**
  * Wipe a saved push channel. Empty-on-save means "leave unchanged" (so a masked
@@ -1043,12 +1048,20 @@ export async function setJevPrefilterEnabledAction(enabled: boolean): Promise<Pu
   }
 }
 
+function ntfyFormInput(settings: Record<string, string>) {
+  return {
+    ...(settings.ntfyUrl?.trim() ? { url: settings.ntfyUrl.trim() } : {}),
+    ...(settings.ntfyTopic?.trim() ? { topic: settings.ntfyTopic.trim() } : {}),
+    ...(settings.ntfyToken?.trim() ? { token: settings.ntfyToken.trim() } : {}),
+  };
+}
+
 export async function testPushNotificationAction(
   settings: Record<string, string>,
 ): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {
-    const { sendPushNotifications } = await import("@media-track/workflow");
+    const { sendPushNotifications, resolveNtfyConfig, parseNtfyConfig } = await import("@media-track/workflow");
     const { getAccountScopedSettings, getCurrentAccountId } = await import("../lib/workflow-runtime");
 
     // Per-account: read THIS account's saved push config (account → global), and
@@ -1061,6 +1074,13 @@ export async function testPushNotificationAction(
       configFromDb[key] = formValue || dbValue || "";
     }
 
+    const overrides = ntfyFormInput(settings);
+    const ntfyOverride = Object.keys(overrides).length
+      ? parseNtfyConfig({ ...await resolveNtfyConfig(repository), ...overrides })
+      : null;
+    if (Object.keys(overrides).length && !ntfyOverride) {
+      return { success: false, message: "请输入有效的 ntfy 地址与 Topic" };
+    }
     const sentTo = await sendPushNotifications({
       repository,
       notification: {
@@ -1072,9 +1092,10 @@ export async function testPushNotificationAction(
         createdAt: new Date().toISOString(),
       },
       overrideConfig: configFromDb,
+      ...(ntfyOverride ? { ntfyOverride } : {}),
     });
     
-    return { success: true, sentTo };
+    return sentTo.length ? { success: true, sentTo } : { success: false, message: "没有渠道成功发送，请检查配置" };
   } catch (error) {
     return { success: false, message: `测试失败：${String(error)}` };
   }

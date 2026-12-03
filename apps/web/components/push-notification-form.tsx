@@ -40,12 +40,17 @@ const CHANNELS = [
   },
 ] as const;
 
-export function PushNotificationForm({ configured }: { configured: Record<string, boolean> }) {
+export function PushNotificationForm({ configured, ntfyConfigured, ntfyEndpoint, ntfyTopic }: {
+  configured: Record<string, boolean>;
+  ntfyConfigured?: boolean;
+  ntfyEndpoint?: string;
+  ntfyTopic?: string;
+}) {
   const [isPending, startTransition] = useTransition();
   // Saved keys are NEVER echoed back as plaintext — inputs start empty and show
   // a masked "already saved" placeholder. The user only types to UPDATE a key.
   const [values, setValues] = useState<Record<string, string>>({});
-  const [savedChannels, setSavedChannels] = useState(configured);
+  const [savedChannels, setSavedChannels] = useState({ ...configured, ntfy: ntfyConfigured === true } as Record<string, boolean>);
   const [testResult, setTestResult] = useState<string | null>(null);
 
   const handleSave = () => {
@@ -62,7 +67,7 @@ export function PushNotificationForm({ configured }: { configured: Record<string
       if (result.success) {
         const next = { ...savedChannels };
         for (const [key, value] of Object.entries(values)) {
-          if (value.trim()) next[key] = true;
+          if (value.trim()) next[key.startsWith("ntfy") ? "ntfy" : key] = true;
         }
         setSavedChannels(next);
         setValues({}); // re-mask: drop the just-typed plaintext from the inputs
@@ -87,7 +92,13 @@ export function PushNotificationForm({ configured }: { configured: Record<string
         setSavedChannels((prev) => ({ ...prev, [key]: false }));
         setValues((prev) => {
           const next = { ...prev };
-          delete next[key];
+          if (key === "ntfy") {
+            delete next.ntfyUrl;
+            delete next.ntfyTopic;
+            delete next.ntfyToken;
+          } else {
+            delete next[key];
+          }
           return next;
         });
         setTestResult("✅ 已清除");
@@ -120,6 +131,22 @@ export function PushNotificationForm({ configured }: { configured: Record<string
 
   return (
     <div className="push-form">
+      <div className="push-channel">
+        <label><strong>ntfy · DockDesk</strong><span className="push-help">向 DockDesk 实时推送巡影通知</span></label>
+        {([
+          ["ntfyUrl", "ntfy 地址", savedChannels.ntfy ? ntfyEndpoint ?? "已配置" : "http://nas:8080"],
+          ["ntfyTopic", "ntfy Topic", ntfyTopic ?? "mediary-scout"],
+          ["ntfyToken", "ntfy Token", "留空保留现有 Token，可匿名发布时无需填写"],
+        ] as const).map(([key, label, placeholder]) => (
+          <div className="push-input-row" key={key}>
+            <input aria-label={label} className="push-input" type={key === "ntfyToken" ? "password" : "text"}
+              value={values[key] ?? ""} placeholder={placeholder} disabled={isPending}
+              onChange={(e) => setValues({ ...values, [key]: e.target.value })} />
+          </div>
+        ))}
+        {savedChannels.ntfy ? <button type="button" className="push-clear" disabled={isPending}
+          onClick={() => handleClear("ntfy")}>清除 ntfy 设置</button> : null}
+      </div>
       {CHANNELS.map((channel) => (
         <div className="push-channel" key={channel.key}>
           <label>
