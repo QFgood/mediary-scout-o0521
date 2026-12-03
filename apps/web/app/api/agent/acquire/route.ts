@@ -6,9 +6,9 @@ import { getOwnerAccountId } from "../../../../lib/agent-api/owner";
 
 export async function POST(request: NextRequest) {
   await connection();
-  const denied = await agentApiGuard(request);
-  if (denied) {
-    return denied;
+  const access = await agentApiGuard(request);
+  if (access instanceof NextResponse) {
+    return access;
   }
   try {
     assertNotDemoFromEnv(process.env);
@@ -36,7 +36,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "请提供有效的 query、tmdbId 或 anilistId；AniList 作品需单独指定" }, { status: 400 });
   }
 
-  const accountId = await getOwnerAccountId();
+  const accountId = access.accountId ?? await getOwnerAccountId();
   const result = await acquireMedia(body, accountId);
 
   if (result.status === "ambiguous") {
