@@ -28,6 +28,7 @@ const HANDLER_GUARDED_API_PREFIXES = [
   "/api/health",
   "/api/workflows/",
   "/api/agent/",
+  "/api/tmdb-image",
   "/api/update/busy",
   "/api/update/hold",
 ];
