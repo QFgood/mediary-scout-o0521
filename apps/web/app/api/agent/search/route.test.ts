@@ -25,7 +25,7 @@ describe("GET /api/agent/search", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(agentApiGuard).mockResolvedValue(null);
+    vi.mocked(agentApiGuard).mockResolvedValue({ accountId: null });
     vi.mocked(getOwnerAccountId).mockResolvedValue("owner");
     vi.mocked(getAgentMediaSearchProvider).mockResolvedValue({ searchMedia });
   });
@@ -36,6 +36,14 @@ describe("GET /api/agent/search", () => {
     expect(response.status).toBe(401);
     expect(getOwnerAccountId).not.toHaveBeenCalled();
     expect(searchMedia).not.toHaveBeenCalled();
+  });
+
+  it("uses the signed-in account scope for cookie requests", async () => {
+    vi.mocked(agentApiGuard).mockResolvedValue({ accountId: "member" });
+    searchMedia.mockResolvedValue([]);
+    expect((await GET(request({ query: "Test" }))).status).toBe(200);
+    expect(getAgentMediaSearchProvider).toHaveBeenCalledWith("member");
+    expect(getOwnerAccountId).not.toHaveBeenCalled();
   });
 
   it("returns even a single matching title with its identity and seasons", async () => {

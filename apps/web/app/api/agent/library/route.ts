@@ -5,11 +5,11 @@ import { getWorkflowRepository } from "../../../../lib/workflow-runtime";
 
 export async function GET(request: NextRequest) {
   await connection();
-  const denied = await agentApiGuard(request);
-  if (denied) {
-    return denied;
+  const access = await agentApiGuard(request);
+  if (access instanceof NextResponse) {
+    return access;
   }
-  const accountId = await getOwnerAccountId();
+  const accountId = access.accountId ?? await getOwnerAccountId();
   const storageId = new URL(request.url).searchParams.get("storageId");
   const scope = { accountId, connectedStorageId: storageId || null };
 

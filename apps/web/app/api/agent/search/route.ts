@@ -9,9 +9,9 @@ import { getAgentMediaSearchProvider } from "../../../../lib/agent-api/search";
 
 export async function GET(request: NextRequest) {
   await connection();
-  const denied = await agentApiGuard(request);
-  if (denied) {
-    return denied;
+  const access = await agentApiGuard(request);
+  if (access instanceof NextResponse) {
+    return access;
   }
 
   const query = request.nextUrl.searchParams.get("query")?.trim();
@@ -23,7 +23,7 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    const accountId = await getOwnerAccountId();
+    const accountId = access.accountId ?? await getOwnerAccountId();
     if (source === "anilist") {
       const view = await getAniListSearchView(
         query, undefined, await getAniListClient(accountId),

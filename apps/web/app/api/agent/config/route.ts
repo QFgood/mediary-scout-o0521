@@ -2,24 +2,25 @@ import { connection, NextResponse, type NextRequest } from "next/server";
 import { agentApiGuard } from "../../../../lib/agent-api/guard";
 import { readAgentConfig, writeAgentConfig, type AgentConfigWriteInput } from "../../../../lib/agent-api/config-io";
 import { assertNotDemoFromEnv } from "../../../../lib/demo-mode";
+import { isMultiUserEnabled } from "../../../../lib/workflow-runtime";
 import { getOwnerAccountId } from "../../../../lib/agent-api/owner";
 
 export async function GET(request: NextRequest) {
   await connection();
-  const denied = await agentApiGuard(request);
-  if (denied) {
-    return denied;
+  const access = await agentApiGuard(request);
+  if (access instanceof NextResponse) {
+    return access;
   }
-  const accountId = await getOwnerAccountId();
+  const accountId = access.accountId ?? await getOwnerAccountId();
   const config = await readAgentConfig(accountId);
   return NextResponse.json(config);
 }
 
 export async function PUT(request: NextRequest) {
   await connection();
-  const denied = await agentApiGuard(request);
-  if (denied) {
-    return denied;
+  const access = await agentApiGuard(request);
+  if (access instanceof NextResponse) {
+    return access;
   }
   try {
     assertNotDemoFromEnv(process.env);
@@ -34,7 +35,14 @@ export async function PUT(request: NextRequest) {
     return NextResponse.json({ error: "请求体必须是 JSON" }, { status: 400 });
   }
 
-  const accountId = await getOwnerAccountId();
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return NextResponse.json({ error: "请求体必须是 JSON 对象" }, { status: 400 });
+  }
+  if (body.dailySweepTime !== undefined && access.accountId &&
+      isMultiUserEnabled() && access.accountId !== await getOwnerAccountId()) {
+    return NextResponse.json({ error: "仅实例所有者可修改全局巡检时间" }, { status: 403 });
+  }
+  const accountId = access.accountId ?? await getOwnerAccountId();
   const result = await writeAgentConfig(accountId, body);
   if (!result.ok) {
     return NextResponse.json({ error: result.message, field: result.field }, { status: 400 });

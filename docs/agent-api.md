@@ -2,7 +2,7 @@
 
 桌面版和 Docker 实例都提供一组本地 HTTP 接口，Claude Code、Codex、opencode 这类编程 agent 可以不打开网页就操作巡影：改设置、发起获取、看进度。
 
-开了多用户的实例里，这组接口操作的都是站主账号（第一个注册的那个）；「立即巡检」会把所有账号都巡检一遍。其他成员要操作自己的库，用网页。
+Bearer Token 使用实例所有者账号。已登录的多用户会话只能操作自己的库和个人配置，全量巡检与全局巡检时间仍由实例所有者管理。
 
 ## 开启
 
@@ -47,7 +47,7 @@ skill 用 `curl` 和 `jq` 调接口。Git Bash 不带 `jq`，Windows 上先装�
 | `GET` | `/api/agent/library` | 在追的作品和缺的集 |
 | `GET` | `/api/agent/activity` | 正在跑的任务和最近的通知 |
 
-全部要带 `Authorization: Bearer <token>`。没配 token 时这些接口返回 404（等于不存在）；token 不对或没带返回 401。
+单用户局域网直连可直接调用，无需填写 Token。外网隧道和多用户请求须提供有效的 `Authorization: Bearer <token>` 或已登录的 `mt_session` Cookie。未通过鉴权且未配置 Token 时返回 404，已配置 Token 时返回 401。远程识别沿用网页规则，实例应通过可信局域网或保留 Cloudflare 请求头的隧道访问。
 
 需要先选片的客户端可调用搜索接口并展示返回的 `items`，其中 `posterPath` 是 TMDB 海报路径，缺少海报时为 `null`。用户确认后，向获取接口提交选中的 `tmdbId`、`type` 和需要的 `season`。
 

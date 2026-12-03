@@ -6,11 +6,11 @@ import { getWorkflowRepository, notificationWindowSince } from "../../../../lib/
 
 export async function GET(request: NextRequest) {
   await connection();
-  const denied = await agentApiGuard(request);
-  if (denied) {
-    return denied;
+  const access = await agentApiGuard(request);
+  if (access instanceof NextResponse) {
+    return access;
   }
-  const accountId = await getOwnerAccountId();
+  const accountId = access.accountId ?? await getOwnerAccountId();
   const url = new URL(request.url);
   const limit = Math.min(Math.max(Math.trunc(Number(url.searchParams.get("limit")) || 20), 1), 100);
 
