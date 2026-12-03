@@ -1,3 +1,4 @@
+import { parseNtfyConfig, resolveNtfyConfig, type NtfyConfig } from "@media-track/workflow";
 import {
   getWorkflowRepository,
   getAccountScopedSettings,
@@ -30,7 +31,7 @@ export interface AgentConfigView {
   pansouBaseUrl: string | null;
   prowlarr: { baseURL: string; apiKey: string | null } | null;
   tmdbApiKey: string | null;
-  push: Partial<Record<PushChannelKey, string>>;
+  push: Partial<Record<PushChannelKey, string>> & { ntfy?: Omit<NtfyConfig, "token"> & { token: string | null } };
   storages: Array<{ id: string; brand: string; name: string | null }>;
 }
 
@@ -62,7 +63,7 @@ export async function readAgentConfig(accountId: string): Promise<AgentConfigVie
   const pansou = (await settings.getSetting(PANSOU_BASE_URL_SETTING_KEY))?.trim() || null;
   const tmdbKey = (await settings.getSetting(TMDB_API_KEY_SETTING_KEY))?.trim() || null;
 
-  const push: Partial<Record<PushChannelKey, string>> = {};
+  const push: AgentConfigView["push"] = {};
   for (const key of PUSH_CHANNEL_KEYS) {
     const value = (await settings.getSetting(`push_${key}`))?.trim();
     if (value) {
@@ -72,6 +73,9 @@ export async function readAgentConfig(accountId: string): Promise<AgentConfigVie
       }
     }
   }
+
+  const ntfy = await resolveNtfyConfig(settings);
+  if (ntfy) push.ntfy = { ...ntfy, token: maskSecret(ntfy.token) };
 
   return {
     llm: {
@@ -104,7 +108,7 @@ export interface AgentConfigWriteInput {
   pansouBaseUrl?: string;
   prowlarr?: { baseURL?: string; apiKey?: string };
   tmdbApiKey?: string;
-  push?: Partial<Record<PushChannelKey, string>>;
+  push?: Partial<Record<PushChannelKey, string>> & { ntfy?: Partial<NtfyConfig> & { onlyIfUnset?: boolean } };
 }
 
 export type AgentConfigWriteResult =
@@ -132,17 +136,35 @@ export async function writeAgentConfig(
     [input.llm?.apiKey, "llm.apiKey"],
     [input.prowlarr?.apiKey, "prowlarr.apiKey"],
     [input.tmdbApiKey, "tmdbApiKey"],
-    ...Object.entries(input.push ?? {}).map(
-      ([key, value]) => [value, `push.${key}`] as [string | undefined, string],
-    ),
+    ...PUSH_CHANNEL_KEYS.map((key): [string | undefined, string] => [input.push?.[key], `push.${key}`]),
+    [input.push?.ntfy?.token, "push.ntfy.token"],
   ];
   for (const [value, field] of secretFields) {
-    if (value !== undefined && isMaskedPlaceholder(value)) {
+    if (value !== undefined && (typeof value !== "string" || isMaskedPlaceholder(value))) {
       return {
         ok: false,
         field,
         message: `拒绝写入脱敏占位值（含 ***）。请提供完整的新值，或不传该字段保持不变。`,
       };
+    }
+  }
+
+  const pushNtfy = input.push?.ntfy;
+  let ntfyValue: string | undefined;
+  if (pushNtfy !== undefined) {
+    if (!pushNtfy || typeof pushNtfy !== "object" || Array.isArray(pushNtfy)) {
+      return { ok: false, field: "push.ntfy", message: "ntfy 配置必须是对象" };
+    }
+    const current = await resolveNtfyConfig(getAccountScopedSettings(accountId));
+    if (!pushNtfy.onlyIfUnset || !current) {
+      const next = { ...current, ...pushNtfy };
+      if (next.url === "") {
+        ntfyValue = "";
+      } else {
+        const validated = parseNtfyConfig(next);
+        if (!validated) return { ok: false, field: "push.ntfy", message: "请输入有效的 ntfy 地址与 Topic" };
+        ntfyValue = JSON.stringify(validated);
+      }
     }
   }
 
@@ -248,5 +270,9 @@ export async function writeAgentConfig(
     }
   }
 
+  if (ntfyValue !== undefined) {
+    await setAccount("push_ntfy", ntfyValue);
+    updated.push("push.ntfy");
+  }
   return { ok: true, updated };
 }

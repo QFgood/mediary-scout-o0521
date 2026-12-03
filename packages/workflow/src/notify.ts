@@ -45,6 +45,7 @@ export interface NotifyMessage {
   title: string;
   text: string;
   markdown?: string;
+  ntfyPriority?: 3 | 4;
   url?: string;
   /** A poster/cover image — rendered inline (Server酱 markdown), as the icon
    *  (Bark), or the card thumbnail (企微 news). Absent → text-only. */
@@ -244,6 +245,71 @@ export function createWebhookChannel(options: {
   };
 }
 
+export interface NtfyConfig {
+  url: string;
+  topic: string;
+  token: string;
+}
+
+export function parseNtfyConfig(value: unknown): NtfyConfig | null {
+  if (!value || typeof value !== "object") return null;
+  const { url, topic = "mediary-scout", token = "" } = value as Partial<NtfyConfig>;
+  if (typeof url !== "string" || typeof topic !== "string" || typeof token !== "string" ||
+      !/^[-_A-Za-z0-9]{1,64}$/.test(topic.trim()) || token.length > 1024 || /[\r\n]/.test(token)) return null;
+  try {
+    const base = new URL(url.trim());
+    if (!["http:", "https:"].includes(base.protocol) || base.username || base.password || base.search || base.hash) return null;
+    return { url: base.toString().replace(/\/$/, ""), topic: topic.trim(), token: token.trim() };
+  } catch {
+    return null;
+  }
+}
+
+function ntfyFromEnv(env: Record<string, string | undefined>) {
+  return parseNtfyConfig({
+    url: env["MEDIA_TRACK_NTFY_URL"],
+    topic: env["MEDIA_TRACK_NTFY_TOPIC"]?.trim() || "mediary-scout",
+    token: env["MEDIA_TRACK_NTFY_TOKEN"],
+  });
+}
+
+export async function resolveNtfyConfig(repository: { getSetting(key: string): Promise<string | null> }) {
+  const raw = await repository.getSetting("push_ntfy");
+  if (raw) {
+    try {
+      const config = parseNtfyConfig(JSON.parse(raw));
+      if (config) return config;
+    } catch {
+      // Environment configuration remains available if a saved value is invalid.
+    }
+  }
+  return ntfyFromEnv(process.env);
+}
+
+export function createNtfyChannel(options: NtfyConfig & { fetchImpl?: NotifyFetch }): NotifyChannel {
+  const send: NotifyFetch = options.fetchImpl ?? ((url, init) =>
+    fetchWithTimeout(url, { ...init, redirect: "error" }, DEFAULT_HTTP_TIMEOUT_MS));
+  return {
+    id: "ntfy",
+    async send(message) {
+      const title = message.title.replace(/[\r\n]+/g, " ");
+      // Fetch headers are byte strings. ntfy decodes RFC 2047 for Unicode titles.
+      const header = /^[ -~]*$/.test(title) ? title : `=?UTF-8?B?${Buffer.from(title).toString("base64")}?=`;
+      const result = await send(`${options.url}/${options.topic}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          Title: header,
+          Priority: message.ntfyPriority === 4 ? "4" : "3",
+          ...(options.token ? { Authorization: `Bearer ${options.token}` } : {}),
+        },
+        body: message.text,
+      });
+      assertDelivered("ntfy", result);
+    },
+  };
+}
+
 export function createNotifyChannelsFromEnv(
   env: Record<string, string | undefined> = process.env,
   fetchImpl?: NotifyFetch,
@@ -272,6 +338,8 @@ export function createNotifyChannelsFromEnv(
   if (env["MEDIA_TRACK_PUSH_WEBHOOK_URL"]) {
     channels.push(createWebhookChannel({ url: env["MEDIA_TRACK_PUSH_WEBHOOK_URL"], ...shared }));
   }
+  const ntfy = ntfyFromEnv(env);
+  if (ntfy) channels.push(createNtfyChannel({ ...ntfy, ...shared }));
   return channels;
 }
 
@@ -298,7 +366,11 @@ export async function dispatchNotifications(input: {
     let delivered = false;
     for (const channel of input.channels) {
       try {
-        await channel.send(message);
+        const warning = notification.report
+          ? notification.report.realMissing.length > 0 ||
+            ["partial", "no_coverage", "failed", "retrying"].includes(notification.report.status)
+          : /fail|missing|partial|retry/i.test(notification.kind);
+        await channel.send(channel.id === "ntfy" ? { ...message, ntfyPriority: warning ? 4 : 3 } : message);
         delivered = true;
       } catch (error) {
         failures.push({
@@ -324,6 +396,7 @@ export async function sendPushNotifications(input: {
   repository: { getSetting(key: string): Promise<string | null> };
   notification: NotificationEvent;
   overrideConfig?: Record<string, string>;
+  ntfyOverride?: NtfyConfig;
   fetchImpl?: NotifyFetch;
   /** Source-drive tag for the message (set by the push layer when ≥2 drives). */
   sourceLabel?: string;
@@ -360,6 +433,9 @@ export async function sendPushNotifications(input: {
   if (config.webhook) {
     channels.push(createWebhookChannel({ url: config.webhook, ...shared }));
   }
+
+  const ntfy = input.ntfyOverride ?? await resolveNtfyConfig(input.repository);
+  if (ntfy) channels.push(createNtfyChannel({ ...ntfy, ...shared }));
 
   if (channels.length === 0) {
     return [];

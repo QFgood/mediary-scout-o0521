@@ -858,6 +858,8 @@ async function PushNotificationSection() {
   await connection();
   const repository = getAccountScopedSettings(await getCurrentAccountId());
 
+  const { resolveNtfyConfig } = await import("@media-track/workflow");
+  const ntfy = await resolveNtfyConfig(repository);
   // Only whether each channel is configured — the plaintext key is never sent
   // to the client.
   const configured: Record<string, boolean> = {};
@@ -878,7 +880,7 @@ async function PushNotificationSection() {
         </div>
       </div>
 
-      <PushNotificationForm configured={configured} />
+      <PushNotificationForm configured={configured} ntfyConfigured={Boolean(ntfy)} {...(ntfy ? { ntfyEndpoint: ntfy.url, ntfyTopic: ntfy.topic } : {})} />
     </section>
   );
 }
