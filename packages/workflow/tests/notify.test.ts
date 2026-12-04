@@ -338,7 +338,7 @@ describe("ntfy publisher", () => {
   it("sends an authenticated Unicode title, warning priority and text payload", async () => {
     const requests: RecordedRequest[] = [];
     const channels = createNotifyChannelsFromEnv({
-      MEDIA_TRACK_NTFY_URL: "http://nas:8080/",
+      MEDIA_TRACK_NTFY_URL: "http://nas:5001/ntfy/",
       MEDIA_TRACK_NTFY_TOKEN: "tk_publisher",
     }, recordingFetch(requests));
     const result = await dispatchNotifications({
@@ -353,7 +353,7 @@ describe("ntfy publisher", () => {
     });
     expect(result).toEqual({ sent: 2, failures: [] });
     expect(requests[0]).toEqual({
-      url: "http://nas:8080/mediary-scout", method: "POST", body: "缺少第一集",
+      url: "http://nas:5001/ntfy/mediary-scout", method: "POST", body: "缺少第一集",
       headers: {
         "Content-Type": "text/plain; charset=utf-8",
         Authorization: "Bearer tk_publisher",

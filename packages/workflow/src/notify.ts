@@ -259,7 +259,7 @@ export function parseNtfyConfig(value: unknown): NtfyConfig | null {
   try {
     const base = new URL(url.trim());
     if (!["http:", "https:"].includes(base.protocol) || base.username || base.password || base.search || base.hash) return null;
-    return { url: base.toString().replace(/\/$/, ""), topic: topic.trim(), token: token.trim() };
+    return { url: base.toString().replace(/\/+$/, ""), topic: topic.trim(), token: token.trim() };
   } catch {
     return null;
   }
@@ -295,7 +295,8 @@ export function createNtfyChannel(options: NtfyConfig & { fetchImpl?: NotifyFetc
       const title = message.title.replace(/[\r\n]+/g, " ");
       // Fetch headers are byte strings. ntfy decodes RFC 2047 for Unicode titles.
       const header = /^[ -~]*$/.test(title) ? title : `=?UTF-8?B?${Buffer.from(title).toString("base64")}?=`;
-      const result = await send(`${options.url}/${options.topic}`, {
+      const endpoint = `${options.url.replace(/\/+$/, "")}/${options.topic}`;
+      const result = await send(endpoint, {
         method: "POST",
         headers: {
           "Content-Type": "text/plain; charset=utf-8",
