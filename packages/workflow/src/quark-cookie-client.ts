@@ -207,7 +207,7 @@ export class QuarkCookieClient {
   }
 
   /** Step 4: poll the async task until status===2 (done). false if it never completes. */
-  async pollTask(taskId: string, opts?: { maxAttempts?: number }): Promise<boolean> {
+  async pollTask(taskId: string, opts?: { maxAttempts?: number; onSaved?: (topIds: readonly string[]) => void }): Promise<boolean> {
     const maxAttempts = opts?.maxAttempts ?? this.pollAttempts;
     for (let i = 0; i < maxAttempts; i++) {
       const response = await this.getJson("/1/clouddrive/task", [
@@ -216,6 +216,10 @@ export class QuarkCookieClient {
       ]);
       const data = unwrap(response, "QUARK_TASK_FAILED");
       if (numberValue(recordValue(data, "status")) === 2) {
+        if (opts?.onSaved) {
+          const ids = recordValue(recordValue(data, "save_as"), "save_as_top_fids") ?? recordValue(data, "save_as_top_fids");
+          opts.onSaved(Array.isArray(ids) ? ids.map(stringValue).filter(Boolean) : []);
+        }
         return true;
       }
       await this.sleepFn(this.pollDelayMs);
@@ -250,8 +254,8 @@ export class QuarkCookieClient {
   private async awaitTaskFrom(response: unknown, genericPrefix: string): Promise<void> {
     const data = unwrap(response, genericPrefix);
     const taskId = stringValue(recordValue(data, "task_id"));
-    if (taskId) {
-      await this.pollTask(taskId);
+    if (taskId && !await this.pollTask(taskId)) {
+      throw new Error(`${genericPrefix}: task did not finish`);
     }
   }
 

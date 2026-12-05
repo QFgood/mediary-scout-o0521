@@ -1,3 +1,6 @@
+import { SavedDateBadge } from "../components/saved-date-badge";
+import { DEFAULT_ACCOUNT_ID, tmdbMediaIdentity } from "@media-track/workflow";
+import { loadLibrarySearch } from "../lib/agent-api/library-search";
 import { SearchLoadBoundary, SearchLoadComplete } from "../components/search-load-status";
 import Link from "next/link";
 import { Suspense } from "react";
@@ -172,6 +175,13 @@ async function SearchResults({
   const repository = getWorkflowRepository();
   await ensureDemoSeeded(repository);
   const scope = await getActiveWorkspaceScope(storageId);
+  const lookup = searchView.state === "ready"
+    ? await loadLibrarySearch(repository, scope.accountId ?? DEFAULT_ACCOUNT_ID, scope.connectedStorageId ?? null)
+    : null;
+  const dates = lookup && searchView.state === "ready"
+    ? await Promise.all(searchView.candidates.map(async (candidate) =>
+      (await lookup(tmdbMediaIdentity(candidate.tmdbId, candidate.mediaType))).lastSavedAt))
+    : [];
   const trackedByTmdbId = new Map<number, TrackedSeasonState[]>();
   for (const state of await repository.listTrackedSeasonStates(scope)) {
     // Season-awareness covers anything tracked with seasons — TV AND anime
@@ -235,9 +245,10 @@ async function SearchResults({
           </div>
           {searchView.candidates.length > 0 ? (
             <div className="candidate-grid">
-              {searchView.candidates.map((candidate) => (
+              {searchView.candidates.map((candidate, index) => (
                 <CandidateCard
                   candidate={candidate}
+                  lastSavedAt={dates[index] ?? null}
                   acquiring={inProgressIds.has(candidate.tmdbId)}
                   trackedLabel={
                     // The per-season summary ("第 N 季已获取/追更中") is a TV concept.
@@ -312,12 +323,14 @@ function trackedSummaryLabel(states: TrackedSeasonState[], totalSeasonCount: num
 
 function CandidateCard({
   candidate,
+  lastSavedAt,
   acquiring,
   trackedLabel,
   trackedSeasonNumbers,
   storageId,
 }: {
   candidate: SearchCandidateCard;
+  lastSavedAt: string | null;
   /** This title has a queued/running acquisition — show 获取中, not its
    *  (possibly "有缺集") tracked snapshot, which is misleading mid-acquisition. */
   acquiring: boolean;
@@ -344,6 +357,7 @@ function CandidateCard({
         )}
       </Link>
       <div className="candidate-body">
+        <SavedDateBadge date={lastSavedAt} />
         <div className="candidate-title-row">
           <div>
             <h3>

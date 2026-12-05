@@ -122,6 +122,9 @@ export class QuarkStorageExecutor implements StorageExecutor {
 
     const safeDirectoryId = await this.assertWithinWriteScope(input.directoryId, "transfer");
     const before = new Set((await this.listVideoFiles(safeDirectoryId)).map((f) => f.id));
+    const existingChildren = new Set((await this.client.listItems({ directoryId: safeDirectoryId })).map(idOf));
+    let savedTopIds: readonly string[] = [];
+    let acquiredAt = "";
 
     let providerMessage = "";
     try {
@@ -144,7 +147,8 @@ export class QuarkStorageExecutor implements StorageExecutor {
         pwd_id: parsed.pwdId,
         stoken,
       });
-      await this.client.pollTask(taskId);
+      const completed = await this.client.pollTask(taskId, { onSaved: (ids) => { savedTopIds = ids; } });
+      if (completed) acquiredAt = new Date().toISOString();
     } catch (error) {
       // Auth failures must surface so the worker freezes the drive — never absorbed.
       if (isQuarkAuthError(error)) {
@@ -163,6 +167,26 @@ export class QuarkStorageExecutor implements StorageExecutor {
         ? "succeeded"
         : "no_target_change";
 
+    // A directory diff can include an unrelated upload. Retention is based
+    // only on the new objects explicitly returned by this Quark save task.
+    const ownedFiles = new Set<string>();
+    if (acquiredAt && savedTopIds.length) {
+      try {
+        const verified = new Set(savedTopIds.filter((id) => !existingChildren.has(id)));
+        for (const child of await this.client.listItems({ directoryId: safeDirectoryId })) {
+          const id = idOf(child);
+          if (!id || !verified.has(id)) continue;
+          if (isDirectory(child)) {
+            for (const file of await this.listTree({ directoryId: id })) ownedFiles.add(file.providerFileId);
+          } else {
+            ownedFiles.add(id);
+          }
+        }
+      } catch (error) {
+        ownedFiles.clear();
+        console.warn("[media-retention] could not read Quark save receipt", error);
+      }
+    }
     const attempt: TransferAttempt = {
       id: `${input.workflowRunId}_transfer_${this.nextTransferNumber}`,
       workflowRunId: input.workflowRunId,
@@ -172,6 +196,7 @@ export class QuarkStorageExecutor implements StorageExecutor {
         providerMessage ||
         (status === "no_target_change" ? "转存完成但目标目录未出现新视频" : ""),
       materializedFileIds,
+      ...(ownedFiles.size ? { quarkSaveReceipt: { fileIds: [...ownedFiles], acquiredAt } } : {}),
     };
     this.nextTransferNumber += 1;
     return attempt;

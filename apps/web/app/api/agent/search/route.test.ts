@@ -1,3 +1,5 @@
+import { InMemoryWorkflowRepository } from "@media-track/workflow";
+import { getWorkflowRepository } from "../../../../lib/workflow-runtime";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest, NextResponse } from "next/server";
 import { agentApiGuard } from "../../../../lib/agent-api/guard";
@@ -13,6 +15,7 @@ vi.mock("next/server", async () => {
 });
 vi.mock("../../../../lib/agent-api/guard", () => ({ agentApiGuard: vi.fn() }));
 vi.mock("../../../../lib/agent-api/owner", () => ({ getOwnerAccountId: vi.fn() }));
+vi.mock("../../../../lib/workflow-runtime", () => ({ getWorkflowRepository: vi.fn() }));
 vi.mock("../../../../lib/agent-api/search", () => ({ getAgentMediaSearchProvider: vi.fn() }));
 
 vi.mock("../../../../lib/anilist/search", () => ({ getAniListSearchView: vi.fn() }));
@@ -25,6 +28,7 @@ describe("GET /api/agent/search", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(getWorkflowRepository).mockReturnValue(new InMemoryWorkflowRepository());
     vi.mocked(agentApiGuard).mockResolvedValue({ accountId: null });
     vi.mocked(getOwnerAccountId).mockResolvedValue("owner");
     vi.mocked(getAgentMediaSearchProvider).mockResolvedValue({ searchMedia });
@@ -58,8 +62,24 @@ describe("GET /api/agent/search", () => {
     expect(searchMedia).toHaveBeenCalledWith({ query: "Same title" });
     expect(await response.json()).toEqual({ items: [
       { tmdbId: 2, title: "Same title", originalTitle: "Series", type: "tv", year: 2025, overview: "Synopsis", posterPath: "/series.jpg",
-        seasonNumbers: [1, 2] },
+        seasonNumbers: [1, 2], libraryStatus: "none", lastSavedAt: null },
     ] });
+  });
+
+  it("shows a retained date for a cleaned movie while offering acquisition again", async () => {
+    const repository = vi.mocked(getWorkflowRepository)();
+    const date = "2026-12-05T03:00:00.000Z";
+    vi.spyOn(repository, "listMediaSaveHistory").mockResolvedValue([{
+      source: "tmdb", externalId: "movie:1", mediaType: "movie", title: "Saved film",
+      lastSavedAt: date, cleanedAt: "2027-01-04T03:00:00.000Z",
+    }]);
+    searchMedia.mockResolvedValue([
+      { tmdbId: 1, title: "Saved film", originalTitle: "Saved film", mediaType: "movie", year: 2025, overview: "", seasons: [] },
+    ]);
+    const response = await GET(request({ query: "Saved film" }));
+    expect(await response.json()).toMatchObject({
+      items: [{ tmdbId: 1, libraryStatus: "none", lastSavedAt: date }],
+    });
   });
 
   it("uses the owner's AniList client and identifies results and reservations", async () => {
@@ -77,7 +97,7 @@ describe("GET /api/agent/search", () => {
     expect(searchMedia).not.toHaveBeenCalled();
     expect(await response.json()).toEqual({ source: "anilist", items: [{
       anilistId: 42, title: "作品", originalTitle: "作品", type: "anime", year: 2027,
-      overview: "简介", posterUrl: "https://example.test/poster.jpg", episodeCount: 12, reserve: true,
+      overview: "简介", posterUrl: "https://example.test/poster.jpg", episodeCount: 12, reserve: true, libraryStatus: "none", lastSavedAt: null,
     }] });
   });
 

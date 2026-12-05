@@ -1,3 +1,5 @@
+import { SavedDateBadge } from "./saved-date-badge";
+import { loadLibrarySearch } from "../lib/agent-api/library-search";
 import { SearchLoadComplete } from "./search-load-status";
 import Link from "next/link";
 import { TriangleAlert } from "lucide-react";
@@ -13,7 +15,7 @@ import { AcquireProgressBadge } from "./acquire-progress-badge";
 import { AcquiringPoller } from "./acquiring-poller";
 import { TrendingRow } from "./trending-row";
 import type { AnimeFeed } from "../lib/anilist/client";
-import { isMovieUnreleased } from "@media-track/workflow";
+import { DEFAULT_ACCOUNT_ID, isMovieUnreleased } from "@media-track/workflow";
 
 export async function AniListResults({ query, selectedId, basePath, storageId, animeFeed }: {
   query: string; selectedId: string; basePath: string; storageId: string | undefined; animeFeed: AnimeFeed;
@@ -32,6 +34,10 @@ export async function AniListResults({ query, selectedId, basePath, storageId, a
       </div>
     </section>
   );
+  const scope = await getActiveWorkspaceScope(storageId);
+  const lookup = await loadLibrarySearch(getWorkflowRepository(), scope.accountId ?? DEFAULT_ACCOUNT_ID, scope.connectedStorageId ?? null);
+  const dates = await Promise.all(view.candidates.map(async ({ anilistId }) =>
+    (await lookup({ source: "anilist", externalId: String(anilistId) })).lastSavedAt));
   return (
     <section className="search-results" aria-label="AniList 搜索结果">
       <div className="section-heading"><div><h2>结果</h2><p>{view.candidates.length} 个候选 · 来自 AniList</p></div></div>
@@ -39,7 +45,7 @@ export async function AniListResults({ query, selectedId, basePath, storageId, a
       {Boolean(view.resolvedQueries?.length) && <p className="panel-note">已按作品原名补充搜索 AniList：{view.resolvedQueries!.join("、")}</p>}
       {view.nameLookupUnavailable && <p className="panel-note">中文名称辅助查询暂未完成，可重试或直接输入日文、英文或罗马字名称。</p>}
       {view.candidates.length ? (
-        <div className="candidate-grid">{view.candidates.map((media) => <AniListCandidateCard key={`anilist:${media.anilistId}`} media={media} storageId={storageId} />)}</div>
+        <div className="candidate-grid">{view.candidates.map((media, index) => <AniListCandidateCard key={`anilist:${media.anilistId}`} media={media} storageId={storageId} lastSavedAt={dates[index] ?? null} />)}</div>
       ) : <div className="quiet-state compact"><strong>没有匹配结果</strong><span>可尝试作品的日文、英文或罗马字名称。</span></div>}
     </section>
   );
@@ -48,7 +54,7 @@ export async function AniListResults({ query, selectedId, basePath, storageId, a
 const SEASONS: Record<string, string> = { WINTER: "冬季", SPRING: "春季", SUMMER: "夏季", FALL: "秋季" };
 const STATUSES: Record<string, string> = { FINISHED: "已完结", RELEASING: "播出中", NOT_YET_RELEASED: "尚未播出", CANCELLED: "已取消", HIATUS: "暂停播出" };
 
-export async function AniListCandidateCard({ media, storageId }: { media: AniListMetadata; storageId?: string | undefined }) {
+export async function AniListCandidateCard({ media, storageId, lastSavedAt = null }: { media: AniListMetadata; storageId?: string | undefined; lastSavedAt?: string | null }) {
   const compatibility = await getAniListAcquisitionTarget(media);
   const scope = compatibility.supported ? await getActiveWorkspaceScope(storageId) : undefined;
   const state = compatibility.supported ? await getWorkflowRepository().getTrackedSeasonState(compatibility.target.season.id, scope) : null;
@@ -68,6 +74,7 @@ export async function AniListCandidateCard({ media, storageId }: { media: AniLis
         ) : <span>{media.title.slice(0, 4)}</span>}
       </Link>
       <div className="candidate-body">
+        <SavedDateBadge date={lastSavedAt} />
         <div className="candidate-title-row">
           <div><h3><Link href={detailHref}>{media.title}</Link></h3>
             <p>{media.year ?? "年份未知"} · {media.format ?? "动漫"} · AniList</p></div>
