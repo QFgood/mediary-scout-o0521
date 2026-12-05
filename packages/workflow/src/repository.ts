@@ -1,5 +1,5 @@
 import {
-  saveRecordsFromSnapshot, mediaIdentities,
+  saveRecordsFromSnapshot, mediaIdentities, recordEpisodeAcquisitions,
   type MediaSaveHistory, type SavedMediaRecord, type MediaCleanupCommit,
 } from "./media-retention.js";
 import {
@@ -1105,12 +1105,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
         if ((files.get(file.fileId)?.acquiredAt ?? "") <= file.acquiredAt) files.set(file.fileId, file);
       }
       this.savedMedia.set(key, files);
-      const history = this.mediaHistory.get(retention.accountId) ?? new Map<string, MediaSaveHistory>();
-      for (const entry of retention.history) {
-        const identity = JSON.stringify([entry.source, entry.externalId]);
-        if ((history.get(identity)?.lastSavedAt ?? "") < entry.lastSavedAt) history.set(identity, entry);
-      }
-      this.mediaHistory.set(retention.accountId, history);
+
     }
     const bucketKey = seasonScopeKey(cloned.season.id, cloned.connectedStorageId);
     if (keepCurrentEpisodes === true) {
@@ -1119,6 +1114,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       this.workflowRuns.set(cloned.workflowRun.id, cloned);
       return;
     }
+    cloned.episodes = recordEpisodeAcquisitions(cloned, this.episodesBySeason.get(bucketKey) ?? []);
     this.workflowRuns.set(cloned.workflowRun.id, cloned);
     this.episodesBySeason.set(bucketKey, cloneWorkflowValue(cloned.episodes));
   }
@@ -1203,7 +1199,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       this.workflowRuns.set(cloned.workflowRun.id, cloned);
     } else {
       this.workflowRuns.set(cloned.workflowRun.id, cloned);
-      this.episodesBySeason.set(bucketKey, cloneWorkflowValue(cloned.episodes));
+      this.episodesBySeason.set(bucketKey, recordEpisodeAcquisitions(cloned, existingEpisodes));
     }
 
     return {
@@ -1556,11 +1552,16 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
 
     if (cleanup) {
       this.savedMedia.delete(JSON.stringify([work.accountId, scope.connectedStorageId, work.titleKey]));
-      const history = this.mediaHistory.get(work.accountId);
+      const history = this.mediaHistory.get(work.accountId) ?? new Map<string, MediaSaveHistory>();
       for (const identity of mediaIdentities(states)) {
-        const entry = history?.get(JSON.stringify([identity.source, identity.externalId]));
-        if (entry && entry.lastSavedAt <= cleanup.lastSavedAt) entry.cleanedAt = cleanup.cleanedAt;
+        const key = JSON.stringify([identity.source, identity.externalId]);
+        const entry = history.get(key);
+        if (!entry?.completionVerified || entry.lastSavedAt <= cleanup.lastSavedAt) {
+          history.set(key, { ...identity, title: states[0]!.title.title, mediaType: states[0]!.title.type,
+            lastSavedAt: cleanup.lastSavedAt, cleanedAt: cleanup.cleanedAt, completionVerified: 1 });
+        }
       }
+      this.mediaHistory.set(work.accountId, history);
     }
     return { status: "untracked", removedSeasons: targetSeasonIds.size };
   }

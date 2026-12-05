@@ -822,7 +822,7 @@ async function AutoMediaCleanupSection() {
     <section className="panel" style={{ maxWidth: 720, marginTop: 24 }}>
       <div className="panel-header"><div>
         <h2 className="panel-title">夸克网盘自动清理</h2>
-        <p className="panel-note">每日清理到期的巡影转存文件及媒体库记录，保留上次保存日期。只有记录了转存文件 ID 的作品才参与清理。</p>
+        <p className="panel-note">每日巡检结束后清理到期的巡影转存文件。电影入库后开始计时，剧集完结并补齐全部集数后开始计时。</p>
       </div></div>
       <form action={saveAutoMediaCleanup} style={{ display: "flex", flexWrap: "wrap", gap: 16, alignItems: "center" }}>
         <label><input type="checkbox" name="enabled" defaultChecked={config.enabled} /> 开启自动清理</label>

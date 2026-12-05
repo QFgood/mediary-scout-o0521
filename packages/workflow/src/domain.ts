@@ -82,6 +82,8 @@ export interface MediaTitle {
   releaseDate?: string | null;
   /** Native AniList movie release state; a year-only date must never be guessed. */
   anilistStatus?: string;
+  /** Verified final TMDB episode counts by regular season, only for ended titles. */
+  finalSeasonEpisodes?: Record<number, number>;
   /** Scraped artwork/metadata — durable product state, read straight from the DB. */
   posterPath?: string | null;
   backdropPath?: string | null;
@@ -117,6 +119,7 @@ export interface EpisodeState {
   title: string;
   airStatus: AirStatus;
   obtained: boolean;
+  obtainedAt?: string;
   metadataStatus: MetadataStatus;
   verifiedFileIds: string[];
 }

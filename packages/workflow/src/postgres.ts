@@ -1,5 +1,5 @@
 import {
-  saveRecordsFromSnapshot, mediaIdentities,
+  saveRecordsFromSnapshot, mediaIdentities, recordEpisodeAcquisitions,
   type MediaSaveHistory, type SavedMediaRecord, type MediaCleanupCommit,
 } from "./media-retention.js";
 import pg from "pg";
@@ -101,8 +101,10 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS media_save_history (
   account_id TEXT NOT NULL, source TEXT NOT NULL, external_id TEXT NOT NULL,
   last_saved_at TEXT NOT NULL, cleaned_at TEXT, title TEXT NOT NULL, media_type TEXT NOT NULL,
+  completion_verified INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (account_id, source, external_id)
 );
+ALTER TABLE media_save_history ADD COLUMN IF NOT EXISTS completion_verified INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS media_saved_files (
   account_id TEXT NOT NULL, storage_id TEXT NOT NULL, title_key TEXT NOT NULL,
   file_id TEXT NOT NULL, directory_id TEXT NOT NULL, season_number INTEGER NOT NULL, acquired_at TEXT NOT NULL,
@@ -486,7 +488,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
 
   async listMediaSaveHistory(accountId: string): Promise<MediaSaveHistory[]> {
     await this.ensureSchema();
-    return (await this.pool.query<MediaSaveHistory>(`SELECT source, external_id AS "externalId", last_saved_at AS "lastSavedAt", cleaned_at AS "cleanedAt", title, media_type AS "mediaType"
+    return (await this.pool.query<MediaSaveHistory>(`SELECT source, external_id AS "externalId", last_saved_at AS "lastSavedAt", cleaned_at AS "cleanedAt", title, media_type AS "mediaType", completion_verified AS "completionVerified"
       FROM media_save_history WHERE account_id = $1`, [accountId])).rows;
   }
 
@@ -518,7 +520,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         const storageId = snapshot.connectedStorageId ?? (await client.query<{ connected_storage_id: string }>("SELECT connected_storage_id FROM workflow_runs WHERE id = $1", [snapshot.workflowRun.id])).rows[0]?.connected_storage_id;
         const records = saveRecordsFromSnapshot(snapshot, storageId);
         if (records) {
-          const { accountId, files, history } = records;
+          const { accountId, files } = records;
           for (const file of files) {
             await client.query(`INSERT INTO media_saved_files (account_id, storage_id, title_key, file_id, directory_id, season_number, acquired_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -526,13 +528,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
                directory_id = excluded.directory_id, season_number = excluded.season_number, acquired_at = excluded.acquired_at
              WHERE excluded.acquired_at >= media_saved_files.acquired_at`, [accountId, storageId, snapshot.title.id, file.fileId, file.directoryId, file.seasonNumber, file.acquiredAt]);
           }
-          for (const entry of history) {
-            await client.query(`INSERT INTO media_save_history (account_id, source, external_id, last_saved_at, title, media_type)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (account_id, source, external_id) DO UPDATE SET
-               last_saved_at = excluded.last_saved_at, title = excluded.title, media_type = excluded.media_type, cleaned_at = NULL
-             WHERE excluded.last_saved_at > media_save_history.last_saved_at`, [accountId, entry.source, entry.externalId, entry.lastSavedAt, entry.title, entry.mediaType]);
-          }
+
         }
       }
     });
@@ -1094,7 +1090,11 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       if (cleanup) {
         await client.query(`DELETE FROM media_saved_files WHERE account_id = $1 AND storage_id = $2 AND title_key = $3`, [workScope.accountId, storageValue, workScope.titleKey]);
         for (const identity of mediaIdentities(states)) {
-          await client.query(`UPDATE media_save_history SET cleaned_at = $1 WHERE account_id = $2 AND source = $3 AND external_id = $4 AND last_saved_at <= $5`, [cleanup.cleanedAt, workScope.accountId, identity.source, identity.externalId, cleanup.lastSavedAt]);
+          await client.query(`INSERT INTO media_save_history (account_id, source, external_id, last_saved_at, cleaned_at, title, media_type, completion_verified)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, 1) ON CONFLICT (account_id, source, external_id) DO UPDATE SET
+        last_saved_at = excluded.last_saved_at, cleaned_at = excluded.cleaned_at, title = excluded.title,
+        media_type = excluded.media_type, completion_verified = 1
+        WHERE media_save_history.completion_verified = 0 OR media_save_history.last_saved_at <= excluded.last_saved_at`, [workScope.accountId, identity.source, identity.externalId, cleanup.lastSavedAt, cleanup.cleanedAt, states[0]!.title.title, states[0]!.title.type]);
         }
       }
       return { status: "untracked" as const, removedSeasons: targetSeasonIds.length };
@@ -2156,12 +2156,13 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     await this.deleteWorkflowRunChildren(client, snapshot.workflowRun.id);
 
     if (writeSeasonState) {
+      const episodes = recordEpisodeAcquisitions(snapshot, await this.selectEpisodeStates(client, snapshot.season.id, connectedStorageId));
       // Scope to THIS drive's episodes — never wipe another drive's episodes for the same season.
       await client.query(
         "DELETE FROM episode_states WHERE tracked_season_id = $1 AND connected_storage_id = $2",
         [snapshot.season.id, connectedStorageId],
       );
-      for (const episode of snapshot.episodes) {
+      for (const episode of episodes) {
         await client.query(
           "INSERT INTO episode_states (tracked_season_id, connected_storage_id, episode_code, payload) VALUES ($1, $2, $3, $4::jsonb)",
           [snapshot.season.id, connectedStorageId, episode.episodeCode, json(episode)],

@@ -1,3 +1,5 @@
+import { mediaCleanupSchedule } from "@media-track/workflow";
+import { createCompletionLookup, loadCleanupSettings } from "../../../../lib/agent-api/library-completion";
 import { trackedAcquiredAt } from "../../../../lib/agent-api/library-search";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { agentApiGuard } from "../../../../lib/agent-api/guard";
@@ -19,11 +21,15 @@ export async function GET(request: NextRequest) {
     storageId ? scope : accountId,
   );
 
+  const completion = createCompletionLookup(repository, states);
+  const settings = await loadCleanupSettings(repository, accountId);
+  const now = new Date();
   const items = await Promise.all(states.map(async (state) => {
     const airedMissing = state.episodes.filter(
       (episode) => episode.airStatus === "aired" && !episode.obtained,
     );
     return {
+      ...mediaCleanupSchedule(await completion(state), settings, now),
       title: state.title.title,
       libraryId: state.season.id,
       acquiredAt: await trackedAcquiredAt(repository, state),

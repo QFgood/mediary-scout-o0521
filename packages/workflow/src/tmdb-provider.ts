@@ -201,6 +201,8 @@ interface TmdbTvDetails {
   name: string;
   original_name: string;
   first_air_date: string;
+  status?: string;
+  in_production?: boolean;
   number_of_episodes: number;
   overview: string;
   poster_path: string | null;
@@ -423,6 +425,17 @@ export function createTmdbSearchProviderFromEnv(env: NodeJS.ProcessEnv = process
   return new TmdbSearchProvider({ readToken });
 }
 
+function finalCatalog(details: TmdbTvDetails): Pick<MediaTitle, "finalSeasonEpisodes"> {
+  if (details.status !== "Ended" || details.in_production === true) return {};
+  const seasons = (details.seasons ?? []).filter((season) => (season.season_number ?? 0) > 0);
+  const catalog = Object.fromEntries(seasons.map(({ season_number, episode_count }) => [season_number, episode_count]));
+  if (!seasons.length || Object.keys(catalog).length !== seasons.length ||
+    seasons.some(({ season_number, episode_count }) => !Number.isInteger(season_number) ||
+      !Number.isInteger(episode_count) || (episode_count ?? 0) <= 0) ||
+    seasons.reduce((sum, season) => sum + season.episode_count!, 0) !== details.number_of_episodes) return {};
+  return { finalSeasonEpisodes: catalog as Record<number, number> };
+}
+
 export async function prepareTrackingTarget(input: TvTrackingTargetInput): Promise<PreparedTrackingTarget> {
   const [detailsResult, seasonResult] = await Promise.allSettled([
     input.metadataProvider.getTvDetails(input.tmdbId),
@@ -464,6 +477,7 @@ export async function prepareTrackingTarget(input: TvTrackingTargetInput): Promi
       id: titleId,
       tmdbId: details.id,
       type: tvMediaType(details),
+      ...finalCatalog(details),
       originCountries: details.origin_country,
       title,
       originalTitle: normalizeTitle(details.original_name) || title,
@@ -621,6 +635,7 @@ export async function prepareSeriesTarget(input: {
       id: titleId,
       tmdbId: details.id,
       type: tvMediaType(details),
+      ...finalCatalog(details),
       originCountries: details.origin_country,
       title,
       originalTitle: normalizeTitle(details.original_name) || title,

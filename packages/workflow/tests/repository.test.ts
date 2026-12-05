@@ -212,7 +212,11 @@ describe("InMemoryWorkflowRepository", () => {
 
     await repository.saveWorkflowRunSnapshot(snapshot);
 
-    await expect(repository.listEpisodeStates("season_1")).resolves.toEqual(snapshot.episodes);
+    await expect(repository.listEpisodeStates("season_1")).resolves.toEqual(
+      snapshot.episodes.map((episode) => episode.obtained
+        ? { ...episode, obtainedAt: snapshot.workflowRun.finishedAt }
+        : episode),
+    );
     await expect(repository.listEpisodeStates("missing_season")).resolves.toEqual([]);
   });
 

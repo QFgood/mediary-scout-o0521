@@ -754,7 +754,8 @@ async function patrolTrackedState(args: {
       return (await patrolMovie({ input, deps, state, now })) ?? null;
     }
 
-    if (state.season.status !== "active" || (state.episodes.length === 0 && state.title.source !== "anilist")) {
+    if ((state.season.status !== "active" && !input.syncSeasonMetadata) ||
+        (state.episodes.length === 0 && state.title.source !== "anilist")) {
       return null;
     }
 
@@ -762,11 +763,13 @@ async function patrolTrackedState(args: {
     // after tracking began surface as real gaps this sweep can acquire.
     let season = state.season;
     let episodes = state.episodes;
+    const priorTitle = state.title;
     if (input.syncSeasonMetadata) {
       try {
         const meta = await input.syncSeasonMetadata({
           tmdbId: state.title.tmdbId,
-          ...(state.title.anilistId !== undefined ? { anilistId: state.title.anilistId, accountId: state.accountId } : {}),
+          accountId: state.accountId,
+          ...(state.title.anilistId !== undefined ? { anilistId: state.title.anilistId } : {}),
           seasonNumber: state.season.seasonNumber,
         });
         if (meta) {
@@ -788,6 +791,9 @@ async function patrolTrackedState(args: {
     }
 
     if (state.title.source === "anilist" && (!episodes.length || season.latestAiredEpisode === 0)) return null;
+    if (state.season.status === "completed" && season.totalEpisodes === state.season.totalEpisodes &&
+        JSON.stringify(state.title.finalSeasonEpisodes) === JSON.stringify(priorTitle.finalSeasonEpisodes) &&
+        state.title.anilistStatus === priorTitle.anilistStatus) return null;
     const workflowRunId = input.createWorkflowRunId?.() ?? crypto.randomUUID();
     const startedAt = now();
     const staleActiveRunStartedBefore = staleStartedBefore(

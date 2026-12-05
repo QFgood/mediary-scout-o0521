@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  cleanupSavedQuarkMedia, tmdbMediaIdentity,
+  cleanupSavedQuarkMedia, mediaCompletedAt, mediaCleanupSchedule, tmdbMediaIdentity,
   type PersistWorkflowRunSnapshotInput, type StorageExecutor,
 } from "@media-track/workflow";
 import { createSqliteWorkflowRepository } from "../../../../packages/workflow/src/sqlite";
@@ -74,7 +74,11 @@ describe("single-work actions and retention", () => {
       await repository.saveWorkflowRunSnapshot(film);
       await repository.pruneFinishedWorkflowRuns(due.toISOString());
       expect(await repository.getTrackedSeasonState(film.season.id, scope)).not.toBeNull();
-      expect(await repository.listMediaSaveHistory(scope.accountId)).toMatchObject([{ lastSavedAt: saved }]);
+      const states = await repository.listTrackedSeasonStates(scope);
+      expect(mediaCleanupSchedule(mediaCompletedAt(states), { enabled: true, autoCleanupDays: 30 }, new Date(saved))).toEqual({
+        completedAt: saved, scheduledCleanupAt: due.toISOString(), cleanupRemainingDays: 30,
+      });
+      expect(await repository.listMediaSaveHistory(scope.accountId)).toEqual([]);
     } finally {
       repository.close();
     }
@@ -98,11 +102,11 @@ describe("single-work actions and retention", () => {
         deleteFiles: vi.fn<StorageExecutor["deleteFiles"]>(async ({ fileIds }) => ({ deleted: fileIds })),
       };
       const shared = { repository, scope, storage, days: 30, protectedDirectories: new Set(["ROOT", "0"]) };
-      expect(await cleanupSavedQuarkMedia({ ...shared, now: new Date(due.getTime() - 1) })).toBe(0);
+      expect(await cleanupSavedQuarkMedia({ ...shared, now: new Date(due.getTime() - 1) })).toEqual([]);
       expect(storage.deleteFiles).not.toHaveBeenCalled();
-      expect(await cleanupSavedQuarkMedia({ ...shared, now: due, protectedDirectories: new Set(["target"]) })).toBe(0);
+      expect(await cleanupSavedQuarkMedia({ ...shared, now: due, protectedDirectories: new Set(["target"]) })).toEqual([]);
       expect(storage.listTree).not.toHaveBeenCalled();
-      expect(await cleanupSavedQuarkMedia({ ...shared, now: due })).toBe(1);
+      expect(await cleanupSavedQuarkMedia({ ...shared, now: due })).toEqual(["title-11"]);
       expect(storage.deleteFiles).toHaveBeenCalledExactlyOnceWith({ directoryId: "target", fileIds: ["owned"] });
       expect(await repository.getTrackedSeasonState(film.season.id, scope)).toBeNull();
       expect(await repository.getTrackedSeasonState(legacy.season.id, scope)).not.toBeNull();
@@ -116,4 +120,65 @@ describe("single-work actions and retention", () => {
       repository.close();
     }
   });
+  it.each(["tv", "anime"] as const)("starts the %s clock only when the ended title's final gap is filled", async (type) => {
+    const repository = createSqliteWorkflowRepository({ path: ":memory:" });
+    try {
+      const first = work(33, { obtained: true, owned: true });
+      first.title.type = type;
+      if (type === "anime") {
+        first.title.tmdbId = null;
+        first.title.anilistId = 33;
+        first.title.anilistStatus = "RELEASING";
+      }
+      const storage = {
+        listTree: vi.fn<StorageExecutor["listTree"]>().mockResolvedValue([
+          { providerFileId: "owned", path: "episode.mkv", sizeBytes: 100 },
+        ]),
+        deleteFiles: vi.fn<StorageExecutor["deleteFiles"]>(async ({ fileIds }) => ({ deleted: fileIds })),
+      };
+      const settings = { enabled: true, autoCleanupDays: 30 };
+      const shared = { repository, scope, storage, days: 30, protectedDirectories: new Set<string>() };
+      await repository.saveWorkflowRunSnapshot(first);
+      const ongoing = await repository.listTrackedSeasonStates(scope);
+      ongoing[0]!.episodes[1] = { ...ongoing[0]!.episodes[1]!, obtained: true, obtainedAt: saved };
+      expect(mediaCompletedAt(ongoing)).toBeNull();
+      const current = async () => mediaCompletedAt(await repository.listTrackedSeasonStates(scope));
+      expect(await current()).toBeNull();
+      expect(await cleanupSavedQuarkMedia({ ...shared, now: due })).toEqual([]);
+
+      const ended = structuredClone(first);
+      if (type === "anime") ended.title.anilistStatus = "FINISHED";
+      else ended.title.finalSeasonEpisodes = { 1: 2 };
+      await repository.saveWorkflowRunSnapshot(ended);
+      expect(await current()).toBeNull();
+      expect(await cleanupSavedQuarkMedia({ ...shared, now: due })).toEqual([]);
+      expect(storage.deleteFiles).not.toHaveBeenCalled();
+
+      const completedAt = "2026-12-05T03:00:00.000Z";
+      ended.workflowRun.finishedAt = completedAt;
+      ended.episodes[1]!.obtained = true;
+      ended.transferAttempts[0]!.savedQuarkFiles![0]!.acquiredAt = completedAt;
+      await repository.saveWorkflowRunSnapshot(ended);
+      expect(await current()).toBe(completedAt);
+      if (type === "tv") {
+        const incompleteCatalog = await repository.listTrackedSeasonStates(scope);
+        incompleteCatalog[0]!.title.finalSeasonEpisodes = { 1: 2, 2: 1 };
+        expect(mediaCompletedAt(incompleteCatalog)).toBeNull();
+      }
+      const schedule = mediaCleanupSchedule(await current(), settings, new Date(completedAt));
+      expect(schedule).toEqual({ completedAt, scheduledCleanupAt: "2027-01-04T03:00:00.000Z", cleanupRemainingDays: 30 });
+      expect(mediaCleanupSchedule(completedAt, { ...settings, enabled: false })).toMatchObject({ scheduledCleanupAt: null });
+      // Recording a later acquisition while already complete (a replacement) does not move the clock.
+      ended.workflowRun.finishedAt = "2026-12-06T03:00:00.000Z";
+      ended.transferAttempts[0]!.savedQuarkFiles![0]!.acquiredAt = ended.workflowRun.finishedAt;
+      await repository.saveWorkflowRunSnapshot(ended);
+      expect(await current()).toBe(completedAt);
+      expect(await cleanupSavedQuarkMedia({ ...shared, now: new Date("2027-01-04T02:59:59.999Z") })).toEqual([]);
+      expect(await cleanupSavedQuarkMedia({ ...shared, now: new Date(schedule.scheduledCleanupAt!) })).toEqual(["title-33"]);
+      expect(await repository.listMediaSaveHistory(scope.accountId)).toMatchObject([{ lastSavedAt: completedAt, completionVerified: 1 }]);
+    } finally {
+      repository.close();
+    }
+  });
+
 });
