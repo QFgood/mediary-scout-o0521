@@ -978,6 +978,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     const wantMovie = mediaKind === "movie";
     const states = (await this.listTrackedSeasonStates(scope)).filter(
       (state) =>
+        (!cleanup || state.connectedStorageId === scope.connectedStorageId) &&
         (tmdbId === null ? anilistId !== undefined && state.title.tmdbId === null && state.title.anilistId === anilistId : state.title.tmdbId === tmdbId) &&
         (state.title.type === "movie") === wantMovie &&
         (seasonNumber === undefined || state.season.seasonNumber === seasonNumber),
@@ -1146,11 +1147,15 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     });
   }
 
-  async backfillSeasonCompletion(state: TrackedSeasonState, date: string): Promise<void> {
+  async recordMediaCompletion(state: TrackedSeasonState, completedAt: string, legacyAt: string | null): Promise<void> {
     await this.ensureSchema();
-    await this.pool.query("UPDATE tracked_seasons SET payload = jsonb_set(payload, '{legacyCompletedAt}', to_jsonb($1::text)) " +
-      "WHERE id = $2 AND account_id = $3 AND connected_storage_id = $4 AND payload->>'legacyCompletedAt' IS NULL",
-    [date, state.season.id, state.accountId, state.connectedStorageId ?? UNSCOPED_STORAGE]);
+    await this.pool.query("UPDATE tracked_seasons SET payload = payload || jsonb_strip_nulls(jsonb_build_object(" +
+      "'legacyCompletedAt', coalesce(payload->>'legacyCompletedAt', $1::text), " +
+      "'lastWorkCompletedAt', greatest(payload->>'lastWorkCompletedAt', $2::text))) " +
+      "WHERE id = $3 AND account_id = $4 AND connected_storage_id = $5 " +
+      "AND (coalesce(payload->>'lastWorkCompletedAt', '') < $2 " +
+      "OR ($1 IS NOT NULL AND payload->>'legacyCompletedAt' IS NULL))",
+    [legacyAt, completedAt, state.season.id, state.accountId, state.connectedStorageId ?? UNSCOPED_STORAGE]);
   }
 
   async getLatestAcquisitionRun(state: TrackedSeasonState): Promise<WorkflowRun | undefined> {
@@ -2215,8 +2220,9 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     await client.query(
       "INSERT INTO tracked_seasons (id, media_title_id, account_id, connected_storage_id, payload) VALUES ($1, $2, $3, $4, $5::jsonb) " +
         "ON CONFLICT (id, connected_storage_id) DO UPDATE SET media_title_id = EXCLUDED.media_title_id, " +
-        "payload = CASE WHEN EXCLUDED.payload->>'legacyCompletedAt' IS NULL AND tracked_seasons.payload->>'legacyCompletedAt' IS NOT NULL THEN " +
-        "jsonb_set(EXCLUDED.payload, '{legacyCompletedAt}', tracked_seasons.payload->'legacyCompletedAt') ELSE EXCLUDED.payload END",
+        "payload = EXCLUDED.payload || jsonb_strip_nulls(jsonb_build_object(" +
+        "'legacyCompletedAt', tracked_seasons.payload->'legacyCompletedAt', " +
+        "'lastWorkCompletedAt', tracked_seasons.payload->'lastWorkCompletedAt'))",
       [season.id, season.mediaTitleId, accountId, connectedStorageId, json(season)],
     );
   }

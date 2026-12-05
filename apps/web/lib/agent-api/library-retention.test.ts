@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   backfillLibraryCompletions, backfillMediaCompletion, cleanupSavedQuarkMedia, mediaCompletedAt, mediaCleanupSchedule,
-  seasonReleaseStatus, tmdbMediaIdentity, workReleaseStatus,
+  seasonReleaseStatus, tmdbMediaIdentity, trackedSeasonProgress, workReleaseStatus,
   type PersistWorkflowRunSnapshotInput, type StorageExecutor,
 } from "@media-track/workflow";
 import { createSqliteWorkflowRepository } from "../../../../packages/workflow/src/sqlite";
@@ -226,6 +226,36 @@ describe("single-work actions and retention", () => {
       repository.close();
     }
   });
+
+  it.each([{ anime: true, total: 23 }, { anime: false, total: 1 }])(
+    "backfills a legacy $total/$total title and persists its 30-day cleanup date", async ({ anime, total }) => {
+      const repository = createSqliteWorkflowRepository({ path: ":memory:" });
+      try {
+        const snapshot = work(45, { movie: !anime, obtained: true });
+        snapshot.workflowRun.finishedAt = null;
+        snapshot.season = { ...snapshot.season, status: "completed", totalEpisodes: total,
+          latestAiredEpisode: total, ...(anime ? { acquiredAt: saved, updatedAt: "2026-11-06T02:00:00.000Z" } : {}) };
+        if (anime) {
+          snapshot.title = { ...snapshot.title, type: "anime", tmdbId: null, anilistId: 45, anilistStatus: "FINISHED" };
+        }
+        snapshot.episodes = Array.from({ length: total }, (_, index) => ({
+          ...snapshot.episodes[0]!, episodeCode: `S00E${String(index + 1).padStart(2, "0")}`,
+        }));
+        await repository.saveWorkflowRunSnapshot(snapshot);
+        let states = await repository.listTrackedSeasonStates(scope);
+        expect(states[0]?.season.legacyCompletedAt).toBeUndefined();
+        expect(trackedSeasonProgress(states[0]!)).toEqual({ totalEpisodes: total, obtainedCount: total, missingAired: [] });
+        const completedAt = await backfillMediaCompletion(repository, states, [], new Date(saved));
+        expect(mediaCleanupSchedule(completedAt, { enabled: true, autoCleanupDays: 30 }, new Date(saved)))
+          .toEqual({ completedAt: saved, scheduledCleanupAt: due.toISOString(), cleanupRemainingDays: 30 });
+        states = await repository.listTrackedSeasonStates(scope);
+        expect(states[0]?.season.legacyCompletedAt).toBe(saved);
+        expect(await backfillMediaCompletion(repository, states, [], due)).toBe(saved);
+      } finally {
+        repository.close();
+      }
+    },
+  );
 
   it.each([
     { anilistStatus: "NOT_YET_RELEASED" }, { tmdbStatus: "Planned" }, { year: 2027 },

@@ -1,3 +1,4 @@
+import { trackedSeasonProgress } from "./media-retention.js";
 import type { WorkflowScope } from "./workflow-scope.js";
 import {
   episodeNumberFromCode,
@@ -62,9 +63,7 @@ export async function getTrackedSeasonStatusView(input: {
   const obtainedEpisodes = cells
     .filter((episode) => episode.obtained)
     .map((episode) => episode.episodeCode);
-  const missingAiredEpisodes = cells
-    .filter((episode) => episode.displayState === "missing_aired")
-    .map((episode) => episode.episodeCode);
+  const { totalEpisodes, obtainedCount, missingAired } = trackedSeasonProgress(state);
   const providerAheadEpisodes = cells
     .filter((episode) => episode.displayState === "provider_ahead")
     .map((episode) => episode.episodeCode);
@@ -74,13 +73,13 @@ export async function getTrackedSeasonStatusView(input: {
     title: state.title.title,
     trackedSeasonId: state.season.id,
     seasonNumber: state.season.seasonNumber,
-    totalEpisodes: state.season.totalEpisodes,
+    totalEpisodes,
     latestAiredEpisode: state.season.latestAiredEpisode,
     obtainedEpisodes,
-    missingAiredEpisodes,
+    missingAiredEpisodes: missingAired,
     providerAheadEpisodes,
-    obtainedCount: obtainedEpisodes.length,
-    missingAiredCount: missingAiredEpisodes.length,
+    obtainedCount,
+    missingAiredCount: missingAired.length,
     episodes: cells,
   };
 }

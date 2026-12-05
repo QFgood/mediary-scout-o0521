@@ -103,10 +103,13 @@ export interface TrackedSeason {
   latestAiredEpisode: number;
   latestAiredSource: LatestAiredSource;
   firstAirDate?: string;
+  acquiredAt?: string;
   createdAt?: string;
   updatedAt?: string;
   /** Durable fallback for a complete library entry predating episode timestamps. */
   legacyCompletedAt?: string;
+  /** Last confirmed whole-work completion, retained for the cleanup archive. */
+  lastWorkCompletedAt?: string;
   /** Original selection retained when a reviewed AniList entry maps to this TMDB season.
    * Stored in the existing season JSON payload; no migration or fake TMDB ID. */
   metadataOrigin?: {
