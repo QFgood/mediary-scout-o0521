@@ -1,22 +1,15 @@
 import { createCompletionLookup } from "./library-completion";
 import {
-  isUserVisibleWorkflowKind, mediaIdentities, mediaIdentityKey,
+  isUserVisibleWorkflowKind, latestMediaDate, mediaIdentities, mediaIdentityKey,
   type MediaIdentity, type TrackedSeasonState, type WorkflowRepository,
 } from "@media-track/workflow";
-
-export async function trackedAcquiredAt(repository: WorkflowRepository, state: TrackedSeasonState): Promise<string | null> {
-  if (!state.connectedStorageId) return null;
-  const records = await repository.listSavedMediaFiles(state.accountId, state.connectedStorageId, state.title.id);
-  return records.reduce<string | null>((latest, record) =>
-    record.seasonNumber === state.season.seasonNumber && (!latest || latest < record.acquiredAt) ? record.acquiredAt : latest, null);
-}
 
 export async function loadLibrarySearch(repository: WorkflowRepository, accountId: string, storageId: string | null) {
   const scope = { accountId, connectedStorageId: storageId };
   const [history, states, active] = await Promise.all([
     repository.listMediaSaveHistory(accountId), repository.listTrackedSeasonStates(scope), repository.listActiveWorkflowRuns(scope),
   ]);
-  const historyByIdentity = new Map(history.filter((entry) => entry.cleanedAt && (entry.completionVerified || entry.mediaType === "movie")).map((entry) => [mediaIdentityKey(entry), entry.lastSavedAt]));
+  const historyByIdentity = new Map(history.filter((entry) => entry.cleanedAt && (entry.completionVerified || entry.mediaType === "movie")).map((entry) => [mediaIdentityKey(entry), latestMediaDate([entry.lastSavedAt])]));
   const statesByIdentity = new Map<string, TrackedSeasonState[]>();
   for (const state of states) {
     for (const identity of mediaIdentities([state])) {

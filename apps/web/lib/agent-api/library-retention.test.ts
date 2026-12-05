@@ -187,7 +187,7 @@ describe("single-work actions and retention", () => {
     }
   });
 
-  it("persists startup and read-time backfills for an old movie and all tracked seasons of a Returning Series", async () => {
+  it("backfills at startup and reads dates for an old movie and all tracked seasons of a Returning Series", async () => {
     const repository = createSqliteWorkflowRepository({ path: ":memory:" });
     try {
       const movie = work(40, { movie: true, obtained: true });
@@ -215,6 +215,7 @@ describe("single-work actions and retention", () => {
 
       const lookup = await loadLibrarySearch(repository, scope.accountId, scope.connectedStorageId);
       expect(await lookup(tmdbMediaIdentity(41, "tv"))).toMatchObject({ lastSavedAt: saved });
+      await backfillLibraryCompletions(repository);
       const group = (await repository.listTrackedSeasonStates(scope)).filter((state) => state.title.id === one.title.id);
       expect(group.map((state) => state.season.legacyCompletedAt).sort()).toEqual(["2026-10-01T00:00:00.000Z", saved]);
       expect(workReleaseStatus(group)).toBe("completed");

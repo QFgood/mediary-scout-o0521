@@ -1,3 +1,4 @@
+import { legacyArray, legacyObject, readMediaEpisodes } from "./legacy-media.js";
 import { DEFAULT_ACCOUNT_ID, episodeCode } from "./domain.js";
 import type { EpisodeState, MediaTitle, SavedMediaFile, TrackedSeason, WorkflowKind } from "./domain.js";
 import type { StorageExecutor } from "./ports.js";
@@ -85,7 +86,7 @@ export function recordEpisodeAcquisitions(snapshot: PersistWorkflowRunSnapshotIn
   });
 }
 
-function validTimestamp(value: string | null | undefined): value is string {
+function validTimestamp(value: unknown): value is string {
   return typeof value === "string" && Number.isFinite(Date.parse(value));
 }
 
@@ -102,7 +103,8 @@ function isFutureReleaseDate(value: string | null | undefined, now: Date): boole
 }
 
 export function seasonReleaseStatus(state: TrackedSeasonState, now = new Date()): ReleaseStatus {
-  const { title, season, episodes } = state;
+  const { title, season } = state;
+  const episodes = readMediaEpisodes(state.episodes);
   if (isUpcoming(title, now) || isFutureReleaseDate(season.firstAirDate ?? title.seasonAirDates?.[season.seasonNumber], now) ||
       (season.latestAiredEpisode === 0 && episodes.some((episode) => episode.episodeCode === episodeCode(season.seasonNumber, 1) &&
         isFutureReleaseDate(episode.airDate, now)))) return "upcoming";
@@ -120,6 +122,7 @@ export function seasonReleaseStatus(state: TrackedSeasonState, now = new Date())
 }
 
 export function workReleaseStatus(states: readonly TrackedSeasonState[], now = new Date()): ReleaseStatus {
+  states = legacyArray(states).filter(isTrackedState);
   const state = states[0];
   if (!state) return "unknown";
   if (isUpcoming(state.title, now)) return "upcoming";
@@ -131,12 +134,30 @@ export function workReleaseStatus(states: readonly TrackedSeasonState[], now = n
   return "unknown";
 }
 
-export function trackedSeasonProgress({ title, season, episodes }: TrackedSeasonState) {
+export function trackedSeasonProgress({ title, season, episodes: rawEpisodes }: TrackedSeasonState) {
+  const episodes = readMediaEpisodes(rawEpisodes);
   const totalEpisodes = title.type === "movie" ? 1 : season.totalEpisodes;
   const obtained = new Set(episodes.filter((episode) => episode.obtained).map((episode) => episode.episodeCode));
   const missingAired = [...new Set(episodes.filter((episode) =>
     episode.airStatus === "aired" && !obtained.has(episode.episodeCode)).map((episode) => episode.episodeCode))];
   return { totalEpisodes, obtainedCount: obtained.size, missingAired };
+}
+
+function isTrackedState(value: unknown): value is TrackedSeasonState {
+  const state = value as TrackedSeasonState | null;
+  return !!state?.title && !!state?.season && typeof state.title.id === "string";
+}
+
+export function readSavedMediaFiles(value: unknown): SavedMediaRecord[] {
+  return legacyArray(value).flatMap((entry) => {
+    const file = legacyObject(entry);
+    const fileId = file?.fileId ?? file?.file_id;
+    const directoryId = file?.directoryId ?? file?.directory_id;
+    if (typeof fileId !== "string" || typeof directoryId !== "string") return [];
+    const seasonNumber = file?.seasonNumber ?? file?.season_number;
+    return [{ fileId, directoryId, seasonNumber: typeof seasonNumber === "string" ? Number(seasonNumber) : seasonNumber,
+      acquiredAt: latestMediaDate([file?.acquiredAt, file?.acquired_at]) } as SavedMediaRecord];
+  });
 }
 
 function completeCoverage(states: readonly TrackedSeasonState[], now: Date): boolean {
@@ -151,12 +172,12 @@ function completeCoverage(states: readonly TrackedSeasonState[], now: Date): boo
   });
 }
 
-function latestDate(values: Array<string | null | undefined>): string | null {
+export function latestMediaDate(values: unknown[]): string | null {
   return values.filter(validTimestamp).map((date) => new Date(date).toISOString()).sort().at(-1) ?? null;
 }
 
 function acquisitionTimestamp(state: TrackedSeasonState, files: SavedMediaRecord[]) {
-  const episodes = state.episodes.filter((episode) => episode.obtained);
+  const episodes = readMediaEpisodes(state.episodes).filter((episode) => episode.obtained);
   const dated = episodes.map((episode) => episode.obtainedAt);
   const undatedFileIds = new Set(episodes.filter((episode) => !validTimestamp(episode.obtainedAt))
     .flatMap((episode) => episode.verifiedFileIds ?? []));
@@ -165,19 +186,21 @@ function acquisitionTimestamp(state: TrackedSeasonState, files: SavedMediaRecord
   const hasEpisodeDate = dated.some(validTimestamp);
   const receipts = files.filter((file) => file.seasonNumber === state.season.seasonNumber &&
     (!hasEpisodeDate || undatedFileIds.has(file.fileId)));
-  return latestDate([...dated, ...receipts.map((file) => file.acquiredAt)]);
+  return latestMediaDate([...dated, ...receipts.map((file) => file.acquiredAt)]);
 }
 
 export function mediaCompletedAt(states: readonly TrackedSeasonState[], files: SavedMediaRecord[] = [], now = new Date()): string | null {
+  states = legacyArray(states).filter(isTrackedState);
+  files = readSavedMediaFiles(files);
   if (!completeCoverage(states, now)) return null;
   const dates = states.map((state) => state.season.legacyCompletedAt);
-  return latestDate(states.map((state) => acquisitionTimestamp(state, files)))
-    ?? (dates.every(validTimestamp) ? latestDate(dates) : null);
+  return latestMediaDate(states.map((state) => acquisitionTimestamp(state, files)))
+    ?? (dates.every(validTimestamp) ? latestMediaDate(dates) : null);
 }
 
 export function groupTrackedWorks(states: readonly TrackedSeasonState[]) {
   const works = new Map<string, TrackedSeasonState[]>();
-  for (const state of states) {
+  for (const state of legacyArray(states).filter(isTrackedState)) {
     const key = trackedWorkKey(state);
     const group = works.get(key) ?? [];
     group.push(state);
@@ -190,54 +213,86 @@ export function trackedWorkKey(state: TrackedSeasonState): string {
   return JSON.stringify([state.accountId, state.connectedStorageId, state.title.id]);
 }
 
-export async function backfillMediaCompletion(
-  repository: WorkflowRepository, states: TrackedSeasonState[], files: SavedMediaRecord[], now = new Date(),
-): Promise<string | null> {
+function completionDates(states: readonly TrackedSeasonState[], files: SavedMediaRecord[], now: Date) {
+  const raw = legacyArray(states);
+  states = raw.filter(isTrackedState);
+  // Missing or corrupt tracked seasons cannot establish that the whole work is complete.
+  if (states.length !== raw.length) return null;
+  files = readSavedMediaFiles(files);
   if (!completeCoverage(states, now)) return null;
   const dated = states.map((state) => {
     const { season } = state;
     return {
       state,
       exact: acquisitionTimestamp(state, files),
-      legacy: latestDate([season.legacyCompletedAt]),
-      acquired: latestDate([season.acquiredAt]),
-      updated: latestDate([season.updatedAt]),
-      created: latestDate([season.createdAt]),
+      legacy: latestMediaDate([season.legacyCompletedAt]),
+      acquired: latestMediaDate([season.acquiredAt]),
+      updated: latestMediaDate([season.updatedAt]),
+      created: latestMediaDate([season.createdAt]),
     };
   });
-  const completedAt = latestDate(dated.map((item) => item.exact))
-    ?? latestDate(dated.map((item) => item.legacy))
-    ?? latestDate(dated.map((item) => item.acquired))
-    ?? latestDate(dated.map((item) => item.updated))
-    ?? latestDate(dated.map((item) => item.created))
-    ?? now.toISOString();
-  await Promise.all(dated.map(({ state, exact, legacy, acquired, updated, created }) => {
+  const completedAt = latestMediaDate(dated.map((item) => item.exact))
+    ?? latestMediaDate(dated.map((item) => item.legacy))
+    ?? latestMediaDate(dated.map((item) => item.acquired))
+    ?? latestMediaDate(dated.map((item) => item.updated))
+    ?? latestMediaDate(dated.map((item) => item.created))
+    ?? (Number.isFinite(now.getTime()) ? now.toISOString() : null);
+  return completedAt ? { completedAt, dated } : null;
+}
+
+export function estimateMediaCompletion(states: readonly TrackedSeasonState[], files: SavedMediaRecord[], now = new Date()) {
+  return completionDates(states, files, now)?.completedAt ?? null;
+}
+
+export async function backfillMediaCompletion(
+  repository: WorkflowRepository, states: TrackedSeasonState[], files: SavedMediaRecord[], now = new Date(),
+): Promise<string | null> {
+  const result = completionDates(states, files, now);
+  if (!result) return null;
+  const { completedAt, dated } = result;
+  for (const { state, exact, legacy, acquired, updated, created } of dated) {
     const fallback = acquired ?? updated ?? created ?? completedAt;
     const legacyAt = exact || legacy ? null : fallback < completedAt ? fallback : completedAt;
-    if (!legacyAt && state.season.lastWorkCompletedAt === completedAt) return;
-    return repository.recordMediaCompletion(state, completedAt, legacyAt);
-  }));
+    if (!legacyAt && state.season.lastWorkCompletedAt === completedAt) continue;
+    try {
+      await repository.recordMediaCompletion(state, completedAt, legacyAt);
+    } catch (error) {
+      console.error("[media-completion] backfill write failed", trackedWorkKey(state), state.season.id,
+        error instanceof Error ? error.stack : error);
+    }
+  }
   return completedAt;
 }
 
 export async function backfillLibraryCompletions(repository: WorkflowRepository, states?: TrackedSeasonState[]): Promise<void> {
-  for (const group of groupTrackedWorks(states ?? await repository.listAllTrackedSeasonStates()).values()) {
+  const groups = [...groupTrackedWorks(states ?? await repository.listAllTrackedSeasonStates()).values()];
+  for (const [index, group] of groups.entries()) {
+    // SQLite writes are synchronous inside each async repository method.
+    if (index > 0 && index % 25 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
     const { accountId, connectedStorageId, title } = group[0]!;
-    if (!completeCoverage(group, new Date())) continue;
-    const files = connectedStorageId ? await repository.listSavedMediaFiles(accountId, connectedStorageId, title.id) : [];
-    await backfillMediaCompletion(repository, group, files);
+    try {
+      const files = connectedStorageId ? await repository.listSavedMediaFiles(accountId, connectedStorageId, title.id) : [];
+      await backfillMediaCompletion(repository, group, files);
+    } catch (error) {
+      console.error("[media-completion] backfill read failed", trackedWorkKey(group[0]!),
+        error instanceof Error ? error.stack : error);
+    }
   }
 }
 
 export function mediaCleanupSchedule(
   completedAt: string | null, settings: { enabled: boolean; autoCleanupDays: number }, now = new Date(),
 ) {
-  if (!completedAt || !settings.enabled) return { completedAt, scheduledCleanupAt: null, cleanupRemainingDays: null };
-  const scheduled = Date.parse(completedAt) + settings.autoCleanupDays * 86_400_000;
+  const completion = latestMediaDate([completedAt]);
+  const empty = { completedAt: completion, scheduledCleanupAt: null, cleanupRemainingDays: null };
+  if (!completion || !settings.enabled || !validCleanupDays(settings.autoCleanupDays)) return empty;
+  const scheduled = new Date(Date.parse(completion) + settings.autoCleanupDays * 86_400_000);
+  if (!Number.isFinite(scheduled.getTime())) return empty;
+  const current = now.getTime();
   return {
-    completedAt,
-    scheduledCleanupAt: new Date(scheduled).toISOString(),
-    cleanupRemainingDays: Math.max(0, Math.ceil((scheduled - now.getTime()) / 86_400_000)),
+    completedAt: completion,
+    scheduledCleanupAt: scheduled.toISOString(),
+    cleanupRemainingDays: Number.isFinite(current) ? Math.max(0, Math.ceil((scheduled.getTime() - current) / 86_400_000)) : null,
   };
 }
 
@@ -347,7 +402,7 @@ export async function cleanupQuarkWork(
       if (present.some((id) => !deleted.includes(id))) throw new Error("Quark did not confirm every requested deletion");
       deletedFiles += present.length;
     }
-    const lastSavedAt = completedAt ?? latestDate(latest.map((state) => state.season.lastWorkCompletedAt));
+    const lastSavedAt = completedAt ?? latestMediaDate(latest.map((state) => state.season.lastWorkCompletedAt));
     const result = await repository.untrackTitle(title.tmdbId, scope, title.type === "movie" ? "movie" : "tv",
       undefined, title.anilistId, { runId, cleanedAt, lastSavedAt });
     if (result.status !== "untracked") throw new Error(`Media cleanup could not remove tracking: ${result.status}`);

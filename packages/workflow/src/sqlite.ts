@@ -1,3 +1,4 @@
+import { legacyObject, readEpisodePayloads, readMediaTitle, readTrackedSeason } from "./legacy-media.js";
 import {
   saveRecordsFromSnapshot, mediaIdentities, recordEpisodeAcquisitions,
   type MediaSaveHistory, type SavedMediaRecord, type MediaCleanupCommit,
@@ -6,7 +7,6 @@ import { createRequire } from "node:module";
 import type Database from "better-sqlite3";
 import {
   DEFAULT_ACCOUNT_ID,
-  episodeNumberFromCode,
   HIDDEN_NOTIFICATION_KINDS,
   isStagingJanitorId,
   isUserVisibleNotificationKind,
@@ -332,9 +332,15 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     this.db.pragma("foreign_keys = ON");
     this.db.exec(SQLITE_SCHEMA);
     this.db.transaction(() => {
-      if (!(this.db.pragma("table_info(media_save_history)") as Array<{ name: string }>)
-        .some((column) => column.name === "completion_verified")) {
-        this.db.exec("ALTER TABLE media_save_history ADD COLUMN completion_verified INTEGER NOT NULL DEFAULT 0");
+      for (const [table, columns] of Object.entries({
+        media_save_history: { last_saved_at: "TEXT", cleaned_at: "TEXT", title: "TEXT", media_type: "TEXT",
+          completion_verified: "INTEGER NOT NULL DEFAULT 0" },
+        media_saved_files: { directory_id: "TEXT", season_number: "INTEGER", acquired_at: "TEXT" },
+      })) {
+        const existing = new Set((this.db.pragma(`table_info(${table})`) as Array<{ name: string }>).map(({ name }) => name));
+        for (const [column, type] of Object.entries(columns)) {
+          if (!existing.has(column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+        }
       }
     }).immediate();
   }
@@ -385,7 +391,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
              VALUES (?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (account_id, storage_id, title_key, file_id) DO UPDATE SET
                directory_id = excluded.directory_id, season_number = excluded.season_number, acquired_at = excluded.acquired_at
-             WHERE excluded.acquired_at >= media_saved_files.acquired_at`).run(accountId, storageId, snapshot.title.id, file.fileId, file.directoryId, file.seasonNumber, file.acquiredAt);
+             WHERE media_saved_files.acquired_at IS NULL OR excluded.acquired_at >= media_saved_files.acquired_at`).run(accountId, storageId, snapshot.title.id, file.fileId, file.directoryId, file.seasonNumber, file.acquiredAt);
           }
 
         }
@@ -733,9 +739,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         "SELECT payload FROM episode_states WHERE tracked_season_id = ? AND connected_storage_id = ?",
       )
       .all(trackedSeasonId, connectedStorageId) as Array<{ payload: string }>;
-    return rows
-      .map((row) => JSON.parse(row.payload) as EpisodeState)
-      .sort((a, b) => episodeNumberFromCode(a.episodeCode) - episodeNumberFromCode(b.episodeCode));
+    return readEpisodePayloads(rows.map((row) => row.payload));
   }
 
   private selectWorkflowRuns(trackedSeasonId: string, connectedStorageId: string): WorkflowRun[] {
@@ -744,7 +748,10 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         "SELECT payload FROM workflow_runs WHERE tracked_season_id = ? AND connected_storage_id = ?",
       )
       .all(trackedSeasonId, connectedStorageId) as Array<{ payload: string }>;
-    return rows.map((row) => JSON.parse(row.payload) as WorkflowRun);
+    return rows.flatMap((row) => {
+      const run = legacyObject(row.payload);
+      return typeof run?.startedAt === "string" ? [run as unknown as WorkflowRun] : [];
+    });
   }
 
   private selectWorkflowRunsForTitle(
@@ -1245,12 +1252,12 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
 
   async recordMediaCompletion(state: TrackedSeasonState, completedAt: string, legacyAt: string | null): Promise<void> {
     this.db.prepare("UPDATE tracked_seasons SET payload = json_set(" +
-      "CASE WHEN @legacyAt IS NOT NULL AND json_extract(payload, '$.legacyCompletedAt') IS NULL " +
+      "CASE WHEN @legacyAt IS NOT NULL AND julianday(json_extract(payload, '$.legacyCompletedAt')) IS NULL " +
       "THEN json_set(payload, '$.legacyCompletedAt', @legacyAt) ELSE payload END, '$.lastWorkCompletedAt', " +
       "max(coalesce(json_extract(payload, '$.lastWorkCompletedAt'), ''), @completedAt)) " +
-      "WHERE id = @seasonId AND account_id = @accountId AND connected_storage_id = @storageId " +
+      "WHERE id = @seasonId AND account_id = @accountId AND connected_storage_id = @storageId AND json_type(CASE WHEN json_valid(payload) THEN payload ELSE 'null' END) = 'object' " +
       "AND (coalesce(json_extract(payload, '$.lastWorkCompletedAt'), '') < @completedAt " +
-      "OR (@legacyAt IS NOT NULL AND json_extract(payload, '$.legacyCompletedAt') IS NULL))")
+      "OR (@legacyAt IS NOT NULL AND julianday(json_extract(payload, '$.legacyCompletedAt')) IS NULL))")
       .run({ legacyAt, completedAt, seasonId: state.season.id, accountId: state.accountId,
         storageId: state.connectedStorageId ?? UNSCOPED_STORAGE });
   }
@@ -1266,28 +1273,28 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     scopeArg?: ScopeArg,
   ): Promise<TrackedSeasonState | null> {
     const scope = normalizeScope(scopeArg);
-    // Mirror the oracle: the LATEST run (by startedAt desc) for this season within
-    // scope defines the state; episodes come from that (season, drive) bucket.
-    const latest = this.scopedRunRows()
-      .filter(
-        (row) =>
-          row.trackedSeasonId === trackedSeasonId &&
-          scopeMatches(scope, row.accountId, row.connectedStorageId),
-      )
+    // Split copies can exist in different drives. Keep the legacy preference
+    // for the most recently started copy when the caller omits a drive.
+    const latest = this.scopedRunRows().filter((row) => row.trackedSeasonId === trackedSeasonId &&
+      scopeMatches(scope, row.accountId, row.connectedStorageId))
       .sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
-    if (latest) return this.trackedSeasonStateFromRun(latest);
+    if (latest) {
+      const state = this.trackedSeasonStateFromRun(latest);
+      if (state) return state;
+    }
     return this.trackedSeasonRows().filter((row) => row.trackedSeasonId === trackedSeasonId &&
-      scopeMatches(scope, row.accountId, row.connectedStorageId)).map((row) => this.trackedSeasonStateFromRun(row))[0] ?? null;
+      scopeMatches(scope, row.accountId, row.connectedStorageId))
+      .map((row) => this.trackedSeasonStateFromRun(row)).find((row) => row !== null) ?? null;
   }
 
   async listTrackedSeasonStates(scopeArg?: ScopeArg): Promise<TrackedSeasonState[]> {
     const scope = normalizeScope(scopeArg);
     return this.trackedSeasonRows().filter((row) => scopeMatches(scope, row.accountId, row.connectedStorageId))
-      .map((row) => this.trackedSeasonStateFromRun(row)).sort(compareTrackedSeasonStates);
+      .map((row) => this.trackedSeasonStateFromRun(row)).filter((row) => row !== null).sort(compareTrackedSeasonStates);
   }
 
   async listAllTrackedSeasonStates(): Promise<TrackedSeasonState[]> {
-    return this.trackedSeasonRows().map((row) => this.trackedSeasonStateFromRun(row)).sort(compareTrackedSeasonStates);
+    return this.trackedSeasonRows().map((row) => this.trackedSeasonStateFromRun(row)).filter((row) => row !== null).sort(compareTrackedSeasonStates);
   }
 
   private trackedSeasonRows() {
@@ -1337,10 +1344,12 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       .prepare("SELECT payload, account_id, connected_storage_id FROM workflow_runs")
       .all() as Array<{ payload: string; account_id: string; connected_storage_id: string | null }>;
     // Hides rows the previous janitor wrote.
-    return rows.map((row) => {
-      const run = JSON.parse(row.payload) as WorkflowRun;
+    return rows.flatMap((row) => {
+      const raw = legacyObject(row.payload);
+      if (typeof raw?.id !== "string" || typeof raw.trackedSeasonId !== "string" || typeof raw.startedAt !== "string") return [];
+      const run = raw as unknown as WorkflowRun;
       const rawStorage = row.connected_storage_id ?? null;
-      return {
+      return [{
         id: run.id,
         trackedSeasonId: run.trackedSeasonId,
         accountId: row.account_id ?? DEFAULT_ACCOUNT_ID,
@@ -1348,7 +1357,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         startedAt: run.startedAt,
         kind: run.kind,
         status: run.status,
-      };
+      }];
     }).filter((row) => !isStagingJanitorId(row.id) && !isStagingJanitorId(row.trackedSeasonId));
   }
 
@@ -1376,28 +1385,27 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     trackedSeasonId: string;
     accountId: string;
     connectedStorageId: string | null;
-  }): TrackedSeasonState {
+  }): TrackedSeasonState | null {
     const storageValue = row.connectedStorageId ?? UNSCOPED_STORAGE;
     const seasonRow = this.db
-      .prepare("SELECT payload FROM tracked_seasons WHERE id = ? AND connected_storage_id = ?")
-      .get(row.trackedSeasonId, storageValue) as { payload: string } | undefined;
-    if (!seasonRow) {
-      throw new Error(`Missing tracked season ${row.trackedSeasonId} on storage ${storageValue}`);
-    }
-    const season = JSON.parse(seasonRow.payload) as TrackedSeason;
-    const titleRow = this.db
-      .prepare("SELECT payload FROM media_titles WHERE id = ?")
+      .prepare("SELECT payload, media_title_id FROM tracked_seasons WHERE id = ? AND connected_storage_id = ?")
+      .get(row.trackedSeasonId, storageValue) as { payload: string; media_title_id: string } | undefined;
+    if (!seasonRow) return null;
+    const season = readTrackedSeason(seasonRow.payload, row.trackedSeasonId, seasonRow.media_title_id);
+    const titleRow = this.db.prepare("SELECT payload FROM media_titles WHERE id = ?")
       .get(season.mediaTitleId) as { payload: string } | undefined;
-    if (!titleRow) {
-      throw new Error(`Missing media title ${season.mediaTitleId} for tracked season ${season.id}`);
+    const title = readMediaTitle(titleRow?.payload, season.mediaTitleId);
+    if (!title) {
+      console.error("[library] invalid or missing media title", season.mediaTitleId, season.id);
+      return null;
     }
-    const title = JSON.parse(titleRow.payload) as MediaTitle;
+    const episodes = this.selectEpisodeStates(season.id, storageValue);
     return cloneWorkflowValue({
       accountId: row.accountId,
       connectedStorageId: row.connectedStorageId,
       title,
       season,
-      episodes: this.selectEpisodeStates(season.id, storageValue),
+      episodes: episodes.length ? episodes : readEpisodePayloads([legacyObject(seasonRow.payload)?.episodes]),
     });
   }
 

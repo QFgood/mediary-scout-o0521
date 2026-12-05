@@ -959,7 +959,12 @@ export async function runStartupMigrations(): Promise<void> {
     if (filled > 0) {
       console.log(`[media-track] backfilled connected_storage_id on ${filled} legacy row(s)`);
     }
-    await backfillLibraryCompletions(getWorkflowRepository());
+    const repository = getWorkflowRepository();
+    setImmediate(() => {
+      void backfillLibraryCompletions(repository).catch((error: unknown) => {
+        console.error("[media-completion] startup backfill failed", error instanceof Error ? error.stack : error);
+      });
+    });
   } catch (error) {
     console.error(`[media-track] startup migration failed: ${String(error)}`);
   }
