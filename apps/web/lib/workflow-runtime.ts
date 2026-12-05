@@ -2001,12 +2001,13 @@ async function resolveQuarkCleanup(accountId: string, storageId: string) {
   };
 }
 
-export async function cleanupLibraryWork(accountId: string, storageId: string, titleId: string) {
+export async function cleanupLibraryWork(accountId: string, storageId: string | null, titleId: string) {
   if (!mayStartRun()) return { status: "busy" as const };
-  const cleanup = await resolveQuarkCleanup(accountId, storageId);
-  if (!cleanup) return { status: "quark_unavailable" as const };
+  const cleanup = storageId ? await resolveQuarkCleanup(accountId, storageId) : null;
+  const context = cleanup ?? { scope: { accountId, connectedStorageId: storageId },
+    storage: null, protectedDirectories: new Set<string>(["0"]) };
   if (!mayStartRun()) return { status: "busy" as const };
-  return whileInFlight(() => cleanupQuarkWork({ repository: getWorkflowRepository(), ...cleanup, titleId, now: new Date() }));
+  return whileInFlight(() => cleanupQuarkWork({ repository: getWorkflowRepository(), ...context, titleId, now: new Date() }));
 }
 
 async function collectDueMediaCleanup(repository: WorkflowRepository): Promise<Map<string, PatrolCleanup>> {

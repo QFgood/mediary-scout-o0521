@@ -131,19 +131,23 @@ export function workReleaseStatus(states: readonly TrackedSeasonState[], now = n
   return "unknown";
 }
 
-function completeCoverage(states: readonly TrackedSeasonState[], now: Date, verifiedMovieSave = false): boolean {
+export function trackedSeasonProgress({ title, season, episodes }: TrackedSeasonState) {
+  const totalEpisodes = title.type === "movie" ? 1 : season.totalEpisodes;
+  const obtained = new Set(episodes.filter((episode) => episode.obtained).map((episode) => episode.episodeCode));
+  const missingAired = [...new Set(episodes.filter((episode) =>
+    episode.airStatus === "aired" && !obtained.has(episode.episodeCode)).map((episode) => episode.episodeCode))];
+  return { totalEpisodes, obtainedCount: obtained.size, missingAired };
+}
+
+function completeCoverage(states: readonly TrackedSeasonState[], now: Date): boolean {
   const first = states[0];
-  if (!first || isUpcoming(first.title, now)) return false;
-  if (first.title.type === "movie") return first.episodes.some((episode) => episode.obtained) || verifiedMovieSave;
+  if (!first) return false;
+  const status = workReleaseStatus(states, now);
+  if (status === "upcoming" || (first.title.type !== "movie" && status === "airing")) return false;
   return states.every((state) => {
-    const { season, episodes } = state;
-    if (seasonReleaseStatus(state, now) !== "completed" || season.totalEpisodes <= 0) return false;
-    const obtained = new Set(episodes.filter((episode) => episode.obtained).map((episode) => episode.episodeCode));
-    if (obtained.size !== season.totalEpisodes) return false;
-    for (let index = 1; index <= season.totalEpisodes; index++) {
-      if (!obtained.has(episodeCode(season.seasonNumber, index))) return false;
-    }
-    return true;
+    if (seasonReleaseStatus(state, now) === "upcoming") return false;
+    const { obtainedCount, totalEpisodes, missingAired } = trackedSeasonProgress(state);
+    return obtainedCount > 0 && obtainedCount === totalEpisodes && missingAired.length === 0;
   });
 }
 
@@ -151,16 +155,24 @@ function latestDate(values: Array<string | null | undefined>): string | null {
   return values.filter(validTimestamp).map((date) => new Date(date).toISOString()).sort().at(-1) ?? null;
 }
 
-function recordedSeasonCompletion(state: TrackedSeasonState, files: SavedMediaRecord[]) {
-  return latestDate(state.episodes.filter((episode) => episode.obtained).map((episode) => episode.obtainedAt))
-    ?? latestDate(files.filter((file) => file.seasonNumber === state.season.seasonNumber).map((file) => file.acquiredAt))
-    ?? latestDate([state.season.legacyCompletedAt]);
+function acquisitionTimestamp(state: TrackedSeasonState, files: SavedMediaRecord[]) {
+  const episodes = state.episodes.filter((episode) => episode.obtained);
+  const dated = episodes.map((episode) => episode.obtainedAt);
+  const undatedFileIds = new Set(episodes.filter((episode) => !validTimestamp(episode.obtainedAt))
+    .flatMap((episode) => episode.verifiedFileIds ?? []));
+  // Once an episode has its own acquisition clock, a later replacement receipt
+  // should still be verified for cleanup without moving that episode's clock.
+  const hasEpisodeDate = dated.some(validTimestamp);
+  const receipts = files.filter((file) => file.seasonNumber === state.season.seasonNumber &&
+    (!hasEpisodeDate || undatedFileIds.has(file.fileId)));
+  return latestDate([...dated, ...receipts.map((file) => file.acquiredAt)]);
 }
 
 export function mediaCompletedAt(states: readonly TrackedSeasonState[], files: SavedMediaRecord[] = [], now = new Date()): string | null {
   if (!completeCoverage(states, now)) return null;
-  const dates = states.map((state) => recordedSeasonCompletion(state, files));
-  return dates.every(Boolean) ? latestDate(dates) : null;
+  const dates = states.map((state) => state.season.legacyCompletedAt);
+  return latestDate(states.map((state) => acquisitionTimestamp(state, files)))
+    ?? (dates.every(validTimestamp) ? latestDate(dates) : null);
 }
 
 export function groupTrackedWorks(states: readonly TrackedSeasonState[]) {
@@ -181,34 +193,37 @@ export function trackedWorkKey(state: TrackedSeasonState): string {
 export async function backfillMediaCompletion(
   repository: WorkflowRepository, states: TrackedSeasonState[], files: SavedMediaRecord[], now = new Date(),
 ): Promise<string | null> {
-  const first = states[0];
-  const verifiedMovieSave = first?.title.type === "movie" && files.length > 0 &&
-    !first.episodes.some((episode) => episode.obtained) &&
-    (await repository.getLatestAcquisitionRun(first))?.status === "succeeded";
-  if (!completeCoverage(states, now, verifiedMovieSave)) return null;
-  const dates = await Promise.all(states.map(async (state) => {
+  if (!completeCoverage(states, now)) return null;
+  const dated = states.map((state) => {
     const { season } = state;
-    const recorded = recordedSeasonCompletion(state, files);
-    const run = !recorded ? await repository.getLatestAcquisitionRun(state) : undefined;
-    if (!recorded && state.title.type === "movie" &&
-        run && ["reserved", "failed", "no_coverage"].includes(run.status)) return null;
-    const successful = run?.status === "succeeded" || run?.status === "partial";
-    const date = recorded ?? latestDate([season.updatedAt]) ?? latestDate([successful ? run?.finishedAt : null])
-      ?? latestDate([season.createdAt]) ?? latestDate([successful ? run?.startedAt : null]);
-    // Preserve provenance per season so a later season with unknown dates
-    // cannot inherit an older season's deadline.
-    if (date && !season.legacyCompletedAt && !state.episodes.some((episode) => episode.obtainedAt)) {
-      await repository.backfillSeasonCompletion(state, date);
-    }
-    return date;
+    return {
+      state,
+      exact: acquisitionTimestamp(state, files),
+      legacy: latestDate([season.legacyCompletedAt]),
+      acquired: latestDate([season.acquiredAt]),
+      updated: latestDate([season.updatedAt]),
+      created: latestDate([season.createdAt]),
+    };
+  });
+  const completedAt = latestDate(dated.map((item) => item.exact))
+    ?? latestDate(dated.map((item) => item.legacy))
+    ?? latestDate(dated.map((item) => item.acquired))
+    ?? latestDate(dated.map((item) => item.updated))
+    ?? latestDate(dated.map((item) => item.created))
+    ?? now.toISOString();
+  await Promise.all(dated.map(({ state, exact, legacy, acquired, updated, created }) => {
+    const fallback = acquired ?? updated ?? created ?? completedAt;
+    const legacyAt = exact || legacy ? null : fallback < completedAt ? fallback : completedAt;
+    if (!legacyAt && state.season.lastWorkCompletedAt === completedAt) return;
+    return repository.recordMediaCompletion(state, completedAt, legacyAt);
   }));
-  return dates.every(Boolean) ? latestDate(dates) : null;
+  return completedAt;
 }
 
 export async function backfillLibraryCompletions(repository: WorkflowRepository, states?: TrackedSeasonState[]): Promise<void> {
   for (const group of groupTrackedWorks(states ?? await repository.listAllTrackedSeasonStates()).values()) {
     const { accountId, connectedStorageId, title } = group[0]!;
-    if (mediaCompletedAt(group) || (title.type !== "movie" && !completeCoverage(group, new Date()))) continue;
+    if (!completeCoverage(group, new Date())) continue;
     const files = connectedStorageId ? await repository.listSavedMediaFiles(accountId, connectedStorageId, title.id) : [];
     await backfillMediaCompletion(repository, group, files);
   }
@@ -250,8 +265,8 @@ const activeKinds: WorkflowKind[] = [
 
 interface QuarkCleanupContext {
   repository: WorkflowRepository;
-  scope: { accountId: string; connectedStorageId: string };
-  storage: Pick<StorageExecutor, "deleteFiles" | "listTree">;
+  scope: { accountId: string; connectedStorageId: string | null };
+  storage: Pick<StorageExecutor, "deleteFiles" | "listTree"> | null;
   protectedDirectories: ReadonlySet<string>;
   now: Date;
 }
@@ -268,7 +283,7 @@ export function hasOwnedCleanupFiles(
 
 export type QuarkCleanupResult =
   | { status: "cleaned"; title: string; deletedFiles: number; removedSeasons: number; completedAt: string | null; cleanedAt: string }
-  | { status: "not_found" | "busy" | "unverified" | "not_due" };
+  | { status: "not_found" | "busy" | "unverified" | "not_due" | "quark_unavailable" };
 
 export async function cleanupQuarkWork(
   input: QuarkCleanupContext & { titleId: string; cutoff?: string; initialStates?: TrackedSeasonState[] },
@@ -276,18 +291,25 @@ export async function cleanupQuarkWork(
   const { repository, scope, storage, now } = input;
   const readStates = async () => (await repository.listTrackedSeasonStates(scope)).filter((item) =>
     item.title.id === input.titleId && item.connectedStorageId === scope.connectedStorageId);
-  const readFiles = () => repository.listSavedMediaFiles(scope.accountId, scope.connectedStorageId, input.titleId);
+  const readFiles = () => scope.connectedStorageId
+    ? repository.listSavedMediaFiles(scope.accountId, scope.connectedStorageId, input.titleId) : Promise.resolve([]);
+  const validate = (files: SavedMediaRecord[], states: TrackedSeasonState[], completedAt: string | null): "not_due" | "unverified" | "quark_unavailable" | null => {
+    if (input.cutoff && (!completedAt || completedAt > input.cutoff)) return "not_due";
+    if (!input.cutoff && !files.length && states.every((state) =>
+      state.episodes.every((episode) => !episode.obtained && !episode.verifiedFileIds?.length))) return null;
+    if (!hasOwnedCleanupFiles(files, states, input.protectedDirectories)) return "unverified";
+    return storage ? null : "quark_unavailable";
+  };
   const check = async (states: TrackedSeasonState[]) => {
     const files = await readFiles();
     const completedAt = await backfillMediaCompletion(repository, states, files, now);
-    return { files, completedAt, verified: hasOwnedCleanupFiles(files, states, input.protectedDirectories) };
+    return { files, completedAt, status: validate(files, states, completedAt) };
   };
   const states = input.initialStates ?? await readStates();
   const first = states[0];
   if (!first) return { status: "not_found" };
   const initial = await check(states);
-  if (!initial.verified) return { status: "unverified" };
-  if (input.cutoff && (!initial.completedAt || initial.completedAt > input.cutoff)) return { status: "not_due" };
+  if (initial.status) return { status: initial.status };
 
   const { title, season, episodes } = first;
   const runId = crypto.randomUUID();
@@ -304,9 +326,8 @@ export async function cleanupQuarkWork(
   try {
     const latest = await readStates();
     if (!latest.length) return { status: "not_found" };
-    const { files, completedAt, verified } = await check(latest);
-    if (!verified) return { status: "unverified" };
-    if (input.cutoff && (!completedAt || completedAt > input.cutoff)) return { status: "not_due" };
+    const { files, completedAt, status } = await check(latest);
+    if (status) return { status };
     const byDirectory = new Map<string, Set<string>>();
     for (const file of files) {
       const ids = byDirectory.get(file.directoryId) ?? new Set<string>();
@@ -315,6 +336,7 @@ export async function cleanupQuarkWork(
     }
     let deletedFiles = 0;
     for (const [directoryId, recordedIds] of byDirectory) {
+      if (!storage) return { status: "quark_unavailable" };
       // Quark's scoped executor independently verifies directory ancestry.
       // Only exact recorded IDs among direct file children are eligible.
       const present = (await storage.listTree({ directoryId, maxDepth: 1 }))
@@ -325,8 +347,9 @@ export async function cleanupQuarkWork(
       if (present.some((id) => !deleted.includes(id))) throw new Error("Quark did not confirm every requested deletion");
       deletedFiles += present.length;
     }
+    const lastSavedAt = completedAt ?? latestDate(latest.map((state) => state.season.lastWorkCompletedAt));
     const result = await repository.untrackTitle(title.tmdbId, scope, title.type === "movie" ? "movie" : "tv",
-      undefined, title.anilistId, { runId, cleanedAt, lastSavedAt: completedAt });
+      undefined, title.anilistId, { runId, cleanedAt, lastSavedAt });
     if (result.status !== "untracked") throw new Error(`Media cleanup could not remove tracking: ${result.status}`);
     committed = true;
     return { status: "cleaned", title: title.title, deletedFiles, removedSeasons: result.removedSeasons, completedAt, cleanedAt };

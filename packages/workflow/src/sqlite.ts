@@ -662,9 +662,11 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       .prepare(
         "INSERT INTO tracked_seasons (id, media_title_id, account_id, connected_storage_id, payload) VALUES (?, ?, ?, ?, ?) " +
           "ON CONFLICT (id, connected_storage_id) DO UPDATE SET media_title_id = excluded.media_title_id, " +
-          "payload = CASE WHEN json_extract(excluded.payload, '$.legacyCompletedAt') IS NULL " +
-          "AND json_extract(tracked_seasons.payload, '$.legacyCompletedAt') IS NOT NULL THEN " +
-          "json_set(excluded.payload, '$.legacyCompletedAt', json_extract(tracked_seasons.payload, '$.legacyCompletedAt')) ELSE excluded.payload END",
+          "payload = json_patch(excluded.payload, json_patch(" +
+          "CASE WHEN json_extract(tracked_seasons.payload, '$.legacyCompletedAt') IS NULL THEN '{}' ELSE " +
+          "json_object('legacyCompletedAt', json_extract(tracked_seasons.payload, '$.legacyCompletedAt')) END, " +
+          "CASE WHEN json_extract(tracked_seasons.payload, '$.lastWorkCompletedAt') IS NULL THEN '{}' ELSE " +
+          "json_object('lastWorkCompletedAt', json_extract(tracked_seasons.payload, '$.lastWorkCompletedAt')) END))",
       )
       .run(season.id, season.mediaTitleId, accountId, connectedStorageId, JSON.stringify(season));
   }
@@ -1095,6 +1097,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     const wantMovie = mediaKind === "movie";
     const states = (await this.listTrackedSeasonStates(scope)).filter(
       (state) =>
+        (!cleanup || state.connectedStorageId === scope.connectedStorageId) &&
         (tmdbId === null ? anilistId !== undefined && state.title.tmdbId === null && state.title.anilistId === anilistId : state.title.tmdbId === tmdbId) &&
         (state.title.type === "movie") === wantMovie &&
         (seasonNumber === undefined || state.season.seasonNumber === seasonNumber),
@@ -1240,10 +1243,16 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     })();
   }
 
-  async backfillSeasonCompletion(state: TrackedSeasonState, date: string): Promise<void> {
-    this.db.prepare("UPDATE tracked_seasons SET payload = json_set(payload, '$.legacyCompletedAt', ?) " +
-      "WHERE id = ? AND account_id = ? AND connected_storage_id = ? AND json_extract(payload, '$.legacyCompletedAt') IS NULL")
-      .run(date, state.season.id, state.accountId, state.connectedStorageId ?? UNSCOPED_STORAGE);
+  async recordMediaCompletion(state: TrackedSeasonState, completedAt: string, legacyAt: string | null): Promise<void> {
+    this.db.prepare("UPDATE tracked_seasons SET payload = json_set(" +
+      "CASE WHEN @legacyAt IS NOT NULL AND json_extract(payload, '$.legacyCompletedAt') IS NULL " +
+      "THEN json_set(payload, '$.legacyCompletedAt', @legacyAt) ELSE payload END, '$.lastWorkCompletedAt', " +
+      "max(coalesce(json_extract(payload, '$.lastWorkCompletedAt'), ''), @completedAt)) " +
+      "WHERE id = @seasonId AND account_id = @accountId AND connected_storage_id = @storageId " +
+      "AND (coalesce(json_extract(payload, '$.lastWorkCompletedAt'), '') < @completedAt " +
+      "OR (@legacyAt IS NOT NULL AND json_extract(payload, '$.legacyCompletedAt') IS NULL))")
+      .run({ legacyAt, completedAt, seasonId: state.season.id, accountId: state.accountId,
+        storageId: state.connectedStorageId ?? UNSCOPED_STORAGE });
   }
 
   async getLatestAcquisitionRun(state: TrackedSeasonState): Promise<WorkflowRun | undefined> {

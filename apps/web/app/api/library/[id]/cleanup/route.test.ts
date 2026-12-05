@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { describe, expect, it, vi } from "vitest";
-import { cleanupQuarkWork, DEFAULT_ACCOUNT_ID, movieAnchorSeason, type StorageExecutor } from "@media-track/workflow";
+import { backfillLibraryCompletions, cleanupQuarkWork, DEFAULT_ACCOUNT_ID, movieAnchorSeason, type PersistWorkflowRunSnapshotInput, type StorageExecutor } from "@media-track/workflow";
 import { createSqliteWorkflowRepository } from "../../../../../../../packages/workflow/src/sqlite";
 import { agentApiGuard } from "../../../../../lib/agent-api/guard";
 import { cleanupLibraryWork, getWorkflowRepository } from "../../../../../lib/workflow-runtime";
@@ -25,10 +25,10 @@ describe("POST /api/library/:id/cleanup", () => {
   });
   const params = { params: Promise.resolve({ id: titleId }) };
 
-  it("removes only receipted direct files and keeps the completion date in the archive", async () => {
+  it.each([false, true])("archives the prior completion and removes only receipted direct files (gap reopened: %s)", async (reopened) => {
     const repository = createSqliteWorkflowRepository({ path: ":memory:" });
     try {
-      await repository.saveWorkflowRunSnapshot({
+      const snapshot: PersistWorkflowRunSnapshotInput = {
         ...scope, season,
         title: { id: titleId, tmdbId: 42, title: "电影", originalTitle: "", type: "movie", year: 2026, aliases: [] },
         workflowRun: { id: "acquisition", kind: "movie_init", trackedSeasonId: season.id,
@@ -42,7 +42,17 @@ describe("POST /api/library/:id/cleanup", () => {
         transferAttempts: [{ id: "transfer", workflowRunId: "acquisition", candidateId: "candidate",
           status: "succeeded", providerMessage: "", materializedFileIds: ["owned"],
           savedQuarkFiles: [{ fileId: "owned", directoryId: "target", acquiredAt: date }] }],
-      });
+      };
+      await repository.saveWorkflowRunSnapshot(snapshot);
+      if (reopened) {
+        await backfillLibraryCompletions(repository);
+        await repository.saveWorkflowRunSnapshot({
+          ...snapshot,
+          workflowRun: { ...snapshot.workflowRun, id: "reopened", startedAt: "2026-12-05T09:00:00.000Z", status: "failed" },
+          episodes: snapshot.episodes.map((episode) => ({ ...episode, obtained: false, verifiedFileIds: [] })),
+          resourceSnapshots: [], transferAttempts: [],
+        });
+      }
       const storage = {
         listTree: vi.fn<StorageExecutor["listTree"]>().mockResolvedValue([
           { providerFileId: "owned", path: "owned.mp4", sizeBytes: 100 },
@@ -58,10 +68,47 @@ describe("POST /api/library/:id/cleanup", () => {
           protectedDirectories: new Set(["root"]) }));
       const response = await POST(request(), params);
       expect(response.status).toBe(200);
-      expect(await response.json()).toMatchObject({ status: "cleaned", deletedFiles: 1, removedSeasons: 1, completedAt: date });
+      expect(await response.json()).toMatchObject({ status: "cleaned", deletedFiles: 1, removedSeasons: 1, completedAt: reopened ? null : date });
       expect(storage.deleteFiles).toHaveBeenCalledExactlyOnceWith({ directoryId: "target", fileIds: ["owned"] });
       expect(await repository.listTrackedSeasonStates(scope)).toEqual([]);
       expect(await repository.listMediaSaveHistory(scope.accountId)).toMatchObject([{ lastSavedAt: date, cleanedAt: now.toISOString() }]);
+    } finally {
+      repository.close();
+    }
+  });
+
+  it("removes an unbound reservation with no files and leaves other workspaces intact", async () => {
+    const repository = createSqliteWorkflowRepository({ path: ":memory:" });
+    try {
+      const snapshot = {
+        accountId: scope.accountId, season,
+        title: { id: titleId, tmdbId: 42, title: "预约", originalTitle: "", type: "movie" as const, year: 2030, aliases: [] },
+        workflowRun: { id: "unbound", kind: "movie_init" as const, trackedSeasonId: season.id,
+          status: "reserved" as const, startedAt: date, finishedAt: date, auditEvents: [] },
+        episodes: [], notifications: [], decisions: [], resourceSnapshots: [], transferAttempts: [],
+      };
+      await repository.saveWorkflowRunSnapshot(snapshot);
+      await repository.saveWorkflowRunSnapshot({ ...snapshot, ...scope, workflowRun: { ...snapshot.workflowRun, id: "bound" } });
+      vi.mocked(agentApiGuard).mockResolvedValue({ accountId: scope.accountId });
+      vi.mocked(getWorkflowRepository).mockReturnValue(repository);
+      vi.mocked(cleanupLibraryWork).mockImplementation(async (accountId, connectedStorageId, id) =>
+        cleanupQuarkWork({ repository, scope: { accountId, connectedStorageId }, titleId: id, storage: null,
+          now: new Date(date), protectedDirectories: new Set() }));
+      const response = await POST(new NextRequest(`https://scout.test/api/library/${season.id}/cleanup`, {
+        method: "POST", body: "{}",
+      }), { params: Promise.resolve({ id: season.id }) });
+      // An unspecified drive cannot pick between identical records.
+      expect(response.status).toBe(409);
+      const unbound = await POST(new NextRequest(`https://scout.test/api/library/${season.id}/cleanup`, {
+        method: "POST", body: JSON.stringify({ storageId: null }),
+      }), { params: Promise.resolve({ id: season.id }) });
+      expect(unbound.status).toBe(200);
+      expect(await unbound.json()).toMatchObject({ status: "cleaned", removedSeasons: 1, deletedFiles: 0, completedAt: null });
+      expect(await repository.listTrackedSeasonStates(scope.accountId)).toMatchObject([{ connectedStorageId: "quark" }]);
+      const removeBound = await POST(request(), params);
+      expect(removeBound.status).toBe(200);
+      expect(await removeBound.json()).toMatchObject({ status: "cleaned", removedSeasons: 1, deletedFiles: 0 });
+      expect(await repository.listMediaSaveHistory(scope.accountId)).toEqual([]);
     } finally {
       repository.close();
     }

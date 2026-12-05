@@ -367,7 +367,7 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
     workflowRunId: string,
     scope?: ScopeArg,
   ): Promise<{ status: "retried" | "not_retriable" }>;
-  backfillSeasonCompletion(state: TrackedSeasonState, date: string): Promise<void>;
+  recordMediaCompletion(state: TrackedSeasonState, completedAt: string, legacyAt: string | null): Promise<void>;
   getLatestAcquisitionRun(state: TrackedSeasonState): Promise<WorkflowRun | undefined>;
   getTrackedSeasonState(trackedSeasonId: string, scope?: ScopeArg): Promise<TrackedSeasonState | null>;
   listTrackedSeasonStates(scope?: ScopeArg): Promise<TrackedSeasonState[]>;
@@ -1109,8 +1109,9 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
 
     }
     const bucketKey = seasonScopeKey(cloned.season.id, cloned.connectedStorageId);
-    const fallback = this.latestSeasonRecordSync(cloned.season.id, cloned.connectedStorageId)?.season.legacyCompletedAt;
-    if (fallback && !cloned.season.legacyCompletedAt) cloned.season.legacyCompletedAt = fallback;
+    const prior = this.latestSeasonRecordSync(cloned.season.id, cloned.connectedStorageId)?.season;
+    if (prior?.legacyCompletedAt) cloned.season.legacyCompletedAt = prior.legacyCompletedAt;
+    if (prior?.lastWorkCompletedAt) cloned.season.lastWorkCompletedAt = prior.lastWorkCompletedAt;
     if (keepCurrentEpisodes === true) {
       const current = this.episodesBySeason.get(bucketKey);
       if (current) cloned.episodes = cloneWorkflowValue(current);
@@ -1190,8 +1191,9 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     cloned.accountId = cloned.accountId ?? DEFAULT_ACCOUNT_ID;
     cloned.connectedStorageId = storageValue;
     const bucketKey = seasonScopeKey(cloned.season.id, storageValue);
-    const fallback = this.latestSeasonRecordSync(cloned.season.id, cloned.connectedStorageId)?.season.legacyCompletedAt;
-    if (fallback && !cloned.season.legacyCompletedAt) cloned.season.legacyCompletedAt = fallback;
+    const prior = this.latestSeasonRecordSync(cloned.season.id, cloned.connectedStorageId)?.season;
+    if (prior?.legacyCompletedAt) cloned.season.legacyCompletedAt = prior.legacyCompletedAt;
+    if (prior?.lastWorkCompletedAt) cloned.season.lastWorkCompletedAt = prior.lastWorkCompletedAt;
     if (input.keepCurrentEpisodes === true) {
       // Tracking here is the latest run record of the (season, drive) plus its episode
       // bucket: this run's record carries the CURRENT title, season and episodes (not the
@@ -1467,6 +1469,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     const wantMovie = mediaKind === "movie";
     const states = (await this.listTrackedSeasonStates(scope)).filter(
       (state) =>
+        (!cleanup || state.connectedStorageId === scope.connectedStorageId) &&
         (tmdbId === null ? anilistId !== undefined && state.title.tmdbId === null && state.title.anilistId === anilistId : state.title.tmdbId === tmdbId) &&
         (state.title.type === "movie") === wantMovie &&
         (seasonNumber === undefined || state.season.seasonNumber === seasonNumber),
@@ -1599,11 +1602,14 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     return { status: "retried" };
   }
 
-  async backfillSeasonCompletion(state: TrackedSeasonState, date: string): Promise<void> {
+  async recordMediaCompletion(state: TrackedSeasonState, completedAt: string, legacyAt: string | null): Promise<void> {
     for (const snapshot of this.workflowRuns.values()) {
       if (snapshot.accountId === state.accountId && (snapshot.connectedStorageId ?? null) === state.connectedStorageId &&
-        snapshot.season.id === state.season.id && !snapshot.season.legacyCompletedAt) {
-        snapshot.season = { ...snapshot.season, legacyCompletedAt: date };
+        snapshot.season.id === state.season.id) {
+        if (legacyAt && !snapshot.season.legacyCompletedAt) snapshot.season.legacyCompletedAt = legacyAt;
+        if (!snapshot.season.lastWorkCompletedAt || snapshot.season.lastWorkCompletedAt < completedAt) {
+          snapshot.season.lastWorkCompletedAt = completedAt;
+        }
       }
     }
   }

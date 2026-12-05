@@ -20,7 +20,9 @@ export async function handleLibraryAction(request: NextRequest, id: string, acti
   const accountId = access.accountId ?? await getOwnerAccountId();
   const repo = getWorkflowRepository();
   const states = (await repo.listTrackedSeasonStates({ accountId, connectedStorageId: body.storageId ?? null }))
-    .filter((state) => state.season.id === id || (action === "cleanup" && state.title.id === id));
+    .filter((state) =>
+      (action !== "cleanup" || body.storageId !== null || state.connectedStorageId === null) &&
+      (state.season.id === id || (action === "cleanup" && state.title.id === id)));
   const targets = action === "cleanup"
     ? [...new Map(states.map((state) => [JSON.stringify([state.connectedStorageId, state.title.id]), state])).values()]
     : states;
@@ -31,9 +33,7 @@ export async function handleLibraryAction(request: NextRequest, id: string, acti
   }
   if (action === "cleanup") {
     try {
-      const result = state.connectedStorageId
-        ? await cleanupLibraryWork(accountId, state.connectedStorageId, state.title.id)
-        : { status: "quark_unavailable" as const };
+      const result = await cleanupLibraryWork(accountId, state.connectedStorageId, state.title.id);
       if (result.status === "cleaned") return NextResponse.json(result);
       const error = result.status === "busy" ? "作品正在处理，请稍后再清理。"
         : result.status === "unverified" ? "缺少可核验的夸克文件记录，作品已保留。"

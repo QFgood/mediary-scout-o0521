@@ -1,4 +1,4 @@
-import { mediaCleanupSchedule, seasonReleaseStatus } from "@media-track/workflow";
+import { mediaCleanupSchedule, seasonReleaseStatus, trackedSeasonProgress } from "@media-track/workflow";
 import { createWorkLookup, loadCleanupSettings } from "../../../../lib/agent-api/library-completion";
 import { trackedAcquiredAt } from "../../../../lib/agent-api/library-search";
 import { connection, NextResponse, type NextRequest } from "next/server";
@@ -21,21 +21,16 @@ export async function GET(request: NextRequest) {
     storageId ? scope : accountId,
   );
 
-  const [settings, drives] = await Promise.all([
-    loadCleanupSettings(repository, accountId), repository.listConnectedStorages(accountId),
-  ]);
+  const settings = await loadCleanupSettings(repository, accountId);
   const now = new Date();
-  const lookup = createWorkLookup(repository, states, drives, now);
+  const lookup = createWorkLookup(repository, states, now);
   const items = await Promise.all(states.map(async (state) => {
-    const airedMissing = state.episodes.filter(
-      (episode) => episode.airStatus === "aired" && !episode.obtained,
-    );
     const work = await lookup(state);
     return {
       ...mediaCleanupSchedule(work.completedAt, settings, now),
       releaseStatus: work.releaseStatus,
       seasonReleaseStatus: seasonReleaseStatus(state, now),
-      canManualCleanup: work.canManualCleanup,
+      canManualCleanup: true,
       title: state.title.title,
       libraryId: state.season.id,
       acquiredAt: await trackedAcquiredAt(repository, state),
@@ -48,9 +43,7 @@ export async function GET(request: NextRequest) {
       year: state.title.year,
       seasonNumber: state.season.seasonNumber,
       status: state.season.status,
-      totalEpisodes: state.season.totalEpisodes,
-      obtainedCount: state.episodes.filter((episode) => episode.obtained).length,
-      missingAired: airedMissing.map((episode) => episode.episodeCode),
+      ...trackedSeasonProgress(state),
       connectedStorageId: state.connectedStorageId ?? null,
     };
   }));
