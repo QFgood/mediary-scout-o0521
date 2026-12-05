@@ -292,7 +292,6 @@ describe("defaultRuntime — 巡检调度接线（IGNORE_TIME_GATE 特例已退�
     vi.resetModules();
     vi.doMock("./workflow-runtime", () => ({
       runNextQueuedWorkflow: vi.fn(async () => ({ status: "idle" })),
-      runAutoMediaCleanupIfDue: vi.fn(async () => undefined),
       runScheduledType3: spy,
       runAutoUpdateIfDue: vi.fn(async () => undefined),
       recoverOrphanedRuns: vi.fn(async () => 0),
@@ -309,7 +308,6 @@ describe("defaultRuntime — 巡检调度接线（IGNORE_TIME_GATE 特例已退�
     vi.resetModules();
     vi.doMock("./workflow-runtime", () => ({
       runNextQueuedWorkflow: vi.fn(async () => ({ status: "idle" })),
-      runAutoMediaCleanupIfDue: vi.fn(async () => undefined),
       runScheduledType3: vi.fn(async () => ({ outcomes: [] })),
       runAutoUpdateIfDue,
       recoverOrphanedRuns: vi.fn(async () => 0),
@@ -327,7 +325,6 @@ describe("defaultRuntime — 巡检调度接线（IGNORE_TIME_GATE 特例已退�
     vi.doMock("./workflow-runtime", () => ({
       runNextQueuedWorkflow,
       getWorkerConcurrency,
-      runAutoMediaCleanupIfDue: vi.fn(async () => undefined),
       runScheduledType3: vi.fn(async () => ({ outcomes: [] })),
       runAutoUpdateIfDue: vi.fn(async () => undefined),
       recoverOrphanedRuns: vi.fn(async () => 0),

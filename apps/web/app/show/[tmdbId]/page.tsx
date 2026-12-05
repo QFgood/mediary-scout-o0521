@@ -1,3 +1,5 @@
+import { MediaCleanupInfo } from "../../../components/media-cleanup-info";
+import { loadTitleSchedule } from "../../../lib/agent-api/library-completion";
 import Link from "next/link";
 import { connection } from "next/server";
 import { Suspense, cache, type ReactNode } from "react";
@@ -128,6 +130,14 @@ async function ShowContent({
     ? await getDetailView(tmdbId, workspace.connectedStorageId ?? undefined, typeHint)
     : null;
 
+  const repository = getWorkflowRepository();
+  const states = view && workspace.accountId
+    ? (await repository.listTrackedSeasonStates({
+      accountId: workspace.accountId, connectedStorageId: workspace.connectedStorageId,
+    })).filter((state) => state.title.tmdbId === tmdbId && (state.title.type === "movie") === (view.kind === "movie"))
+    : [];
+  const schedule = view ? await loadTitleSchedule(repository, workspace.accountId, states) : null;
+
   const backLabel = from === "search" ? "搜索" : from === "library" ? "媒体库" : "返回";
   const backHref =
     from === "library" ? `${workspace.basePath}?tab=library` : `${workspace.basePath}?tab=search`;
@@ -146,6 +156,7 @@ async function ShowContent({
             basePath={workspace.basePath}
             backLabel={backLabel}
             backHref={backHref}
+            schedule={schedule!}
           />
         ) : (
           <TvHub
@@ -154,6 +165,7 @@ async function ShowContent({
             basePath={workspace.basePath}
             backLabel={backLabel}
             backHref={backHref}
+            schedule={schedule!}
           />
         )
       ) : (
@@ -175,12 +187,14 @@ function TvHub({
   basePath,
   backLabel,
   backHref,
+  schedule,
 }: {
   view: TitleHubView;
   storageId: string | undefined;
   basePath: string;
   backLabel: string;
   backHref: string;
+  schedule: Awaited<ReturnType<typeof loadTitleSchedule>>;
 }) {
   const badge = aggregateBadge[view.aggregate];
   // The message card's episode picker: every episode of a tracked season in the library.
@@ -266,6 +280,7 @@ function TvHub({
       </div>
 
       <div className="hub-body">
+        <MediaCleanupInfo schedule={schedule} />
         {view.overview ? <MovieSynopsis overview={view.overview} /> : null}
       </div>
 
@@ -305,12 +320,14 @@ function MovieHub({
   basePath,
   backLabel,
   backHref,
+  schedule,
 }: {
   view: MovieHubView;
   storageId: string | undefined;
   basePath: string;
   backLabel: string;
   backHref: string;
+  schedule: Awaited<ReturnType<typeof loadTitleSchedule>>;
 }) {
   const meta = movieStateMeta[view.state];
   const activityHref = storageId ? `/activity?w=${encodeURIComponent(storageId)}` : "/activity";
@@ -386,6 +403,7 @@ function MovieHub({
           </header>
         </div>
         <div className="hub-body">
+        <MediaCleanupInfo schedule={schedule} />
           {view.overview ? <MovieSynopsis overview={view.overview} /> : null}
           {chips.length > 0 ? (
             <div className="movie-meta-chips">

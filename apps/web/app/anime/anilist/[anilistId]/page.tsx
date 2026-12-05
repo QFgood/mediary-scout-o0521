@@ -1,3 +1,5 @@
+import { MediaCleanupInfo } from "../../../../components/media-cleanup-info";
+import { loadTitleSchedule } from "../../../../lib/agent-api/library-completion";
 import Link from "next/link";
 import { Suspense } from "react";
 import { connection } from "next/server";
@@ -58,6 +60,7 @@ async function AniListDetail({ params, searchParams }: {
   const status = tracked ? await getTrackedSeasonStatusView({ repository, trackedSeasonId: tracked.season.id, scope }) : null;
   const movie = target?.title.type === "movie";
   const unreleased = target?.title.anilistStatus === "NOT_YET_RELEASED" || movie && isMovieUnreleased(target?.title.releaseDate, new Date().toISOString(), target?.title.anilistStatus);
+  const schedule = await loadTitleSchedule(repository, workspace.accountId, tracked ? [tracked] : []);
   const poster = mediaPosterUrl(target?.title.posterPath);
   return (
     <div className="app-shell">
@@ -86,6 +89,7 @@ async function AniListDetail({ params, searchParams }: {
           </header>
           {target.title.overview ? <p className="hub-synopsis">{target.title.overview}</p> : null}
           <p>{movie ? status?.obtainedCount ? "已入库" : unreleased ? tracked ? "尚未上映 · 已预定" : "尚未上映 · 可预定" : "尚未入库" : `已获取 ${status?.obtainedCount ?? 0} 集 · ${target.season.latestAiredSource === "unknown" ? "播出进度暂未确认，等待元数据更新" : `已播出 ${target.season.latestAiredEpisode} / ${target.season.totalEpisodes} 集`}`}</p>
+          <MediaCleanupInfo schedule={schedule} />
           {status && !movie ? <div className="episode-grid hub-episode-grid" aria-label="条目集数状态">{status.episodes.map((episode) => (
             <div key={episode.episodeCode} className={`episode-cell ${episode.displayState.replaceAll("_", "-")}`}
               title={`${episode.episodeCode} · ${LABELS[episode.displayState]}`}>

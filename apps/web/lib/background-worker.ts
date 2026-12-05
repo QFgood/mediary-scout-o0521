@@ -204,7 +204,6 @@ export async function defaultRuntime(): Promise<WorkerRuntime> {
   const {
     runNextQueuedWorkflow,
     runScheduledType3,
-    runAutoMediaCleanupIfDue,
     runAutoUpdateIfDue,
     recoverOrphanedRuns,
     workerHasConfiguredDrive,
@@ -213,14 +212,7 @@ export async function defaultRuntime(): Promise<WorkerRuntime> {
   return {
     runNext: (claim) => runNextQueuedWorkflow(claim),
     concurrency: () => getWorkerConcurrency(),
-    runScheduled: async () => {
-      try {
-        await runAutoMediaCleanupIfDue();
-      } catch (error) {
-        console.error("[media-retention] scheduled cleanup failed", error);
-      }
-      return runScheduledType3();
-    },
+    runScheduled: () => runScheduledType3(),
     autoUpdate: () => runAutoUpdateIfDue(),
     recover: () => recoverOrphanedRuns(),
     isDriveConfigured: () => workerHasConfiguredDrive(),

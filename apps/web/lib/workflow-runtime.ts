@@ -1,3 +1,4 @@
+import { finishPatrol, type PatrolCleanup } from "./patrol-digest";
 import { createHash, randomBytes } from "node:crypto";
 import { isAgentMemoryEnabled } from "./agent-memory-server";
 import { getAniListClient } from "./anilist/server-client";
@@ -1985,50 +1986,41 @@ export async function runScheduledType3(options?: { force?: boolean }): Promise<
   return whileInFlight(() => runScheduledType3Now(options));
 }
 
-export async function runAutoMediaCleanupIfDue(): Promise<void> {
-  if (isDemoMode() || process.env.MEDIA_TRACK_STORAGE_ADAPTER !== "115" || isUpdateHoldActive(Date.now())) return;
-  await whileInFlight(async () => {
-    const repository = getWorkflowRepository();
-    const { date } = beijingDateTime();
-    const now = new Date();
-    const lastRunKey = "media_auto_cleanup_last_day";
-    for (const { id: accountId } of await repository.listAccounts()) {
-      const settings = getAccountScopedSettings(accountId, repository);
-      const config = await readAutoCleanupSettings(settings);
-      if (!config.enabled || await settings.getOwnSetting(lastRunKey) === date) continue;
-      let count = 0;
-      for (const drive of await repository.listConnectedStorages(accountId)) {
-        if (drive.provider !== "quark" || drive.status !== "active" || !drive.rootCid) continue;
-        try {
-          const creds = await getAccountStorageCredentials(accountId, drive.id, false);
-          if (!creds || creds.provider !== "quark" || creds.status !== "active" || !creds.rootCid || !creds.cookie) {
-            continue;
-          }
-          const scopeCids = [creds.rootCid, creds.moviesCid, creds.tvCid, creds.animeCid]
-            .filter((id): id is string => Boolean(id));
-          const storage = createExecutorForBrand({ provider: "quark", cookie: creds.cookie, scopeCids, env: process.env });
-          count += await cleanupSavedQuarkMedia({
-            repository, storage, scope: { accountId, connectedStorageId: drive.id },
-            protectedDirectories: new Set([...scopeCids, "0"]),
-            now, days: config.autoCleanupDays,
-            onError: (error) => console.error("[media-retention] failed to clean a work", error),
-          });
-        } catch (error) {
-          console.error("[media-retention] failed to scan a Quark drive", error);
+async function collectDueMediaCleanup(repository: WorkflowRepository): Promise<Map<string, PatrolCleanup>> {
+  const cleaned = new Map<string, PatrolCleanup>();
+  if (isDemoMode() || process.env.MEDIA_TRACK_STORAGE_ADAPTER !== "115" || !mayStartRun()) return cleaned;
+  const { date } = beijingDateTime();
+  const now = new Date();
+  const lastRunKey = "media_auto_cleanup_last_day";
+  for (const { id: accountId } of await repository.listAccounts()) {
+    const settings = getAccountScopedSettings(accountId, repository);
+    const config = await readAutoCleanupSettings(settings);
+    if (!config.enabled || await settings.getOwnSetting(lastRunKey) === date) continue;
+    const titles: string[] = [];
+    for (const drive of await repository.listConnectedStorages(accountId)) {
+      if (drive.provider !== "quark" || drive.status !== "active" || !drive.rootCid) continue;
+      try {
+        const creds = await getAccountStorageCredentials(accountId, drive.id, false);
+        if (!creds || creds.provider !== "quark" || creds.status !== "active" || !creds.rootCid || !creds.cookie) {
+          continue;
         }
-      }
-      await repository.setAccountSetting(accountId, lastRunKey, date);
-      if (count > 0) {
-        const id = crypto.randomUUID();
-        const title = `已自动清理 ${count} 部满 ${config.autoCleanupDays} 天的作品`;
-        await sendPushNotifications({ repository: settings, notification: {
-          id, workflowRunId: id, kind: "media_auto_cleanup", title,
-          body: "巡影已移除过期的夸克转存文件和媒体库记录。搜索仍可查看上次保存日期。",
-          createdAt: now.toISOString(),
-        } }).catch((error: unknown) => console.error("[media-retention] cleanup push failed", error));
+        const scopeCids = [creds.rootCid, creds.moviesCid, creds.tvCid, creds.animeCid]
+          .filter((id): id is string => Boolean(id));
+        const storage = createExecutorForBrand({ provider: "quark", cookie: creds.cookie, scopeCids, env: process.env });
+        titles.push(...await cleanupSavedQuarkMedia({
+          repository, storage, scope: { accountId, connectedStorageId: drive.id },
+          protectedDirectories: new Set([...scopeCids, "0"]),
+          now, days: config.autoCleanupDays,
+          onError: (error) => console.error("[media-retention] failed to clean a work", error),
+        }));
+      } catch (error) {
+        console.error("[media-retention] failed to scan a Quark drive", error);
       }
     }
-  });
+    await repository.setAccountSetting(accountId, lastRunKey, date);
+    if (titles.length) cleaned.set(accountId, { titles, days: config.autoCleanupDays });
+  }
+  return cleaned;
 }
 
 async function runScheduledType3Now(options?: { force?: boolean }): Promise<ScheduledType3Result> {
@@ -2119,7 +2111,6 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
           JSON.stringify({ date: claimDate, slots: priorClaims }),
         );
       }
-      await pushNotificationsSince(repository, startedAt, completedRunIds);
       return { skipped: "update_in_progress" as const, outcomes: result };
     };
     if (heldBack) return await stopForUpdate();
@@ -2139,8 +2130,47 @@ async function runScheduledType3Now(options?: { force?: boolean }): Promise<Sche
     // The janitor stopped for an update, or the hold started after both had passed their
     // checks: either way the new version should run today's sweep, so do not mark it done.
     if (heldBack || !mayStartRun()) return await stopForUpdate();
+    await finishPatrol({
+      collect: async () => {
+        const grouped = new Map<string, NotificationEvent[]>();
+        if (!completedRunIds.size) return grouped;
+        for (const { accountId, notification } of await repository.listRecentNotificationsWithAccount({
+          since: startedAt, limit: 10_000,
+        })) {
+          if (notification.trigger !== "scheduled" || notification.kind === "daily_digest" ||
+            (!completedRunIds.has(notification.workflowRunId) &&
+              !completedRunIds.has(notification.workflowRunId.replace(/_s\d+$/, "")))) continue;
+          const entries = grouped.get(accountId) ?? [];
+          entries.push(notification);
+          grouped.set(accountId, entries);
+        }
+        return grouped;
+      },
+      cleanup: () => options?.force ? Promise.resolve(new Map()) : collectDueMediaCleanup(repository),
+      publish: async (accountId, body, parent) => {
+        const digest: NotificationEvent = {
+          id: `digest_${accountId}_${startedAt}`,
+          workflowRunId: parent?.workflowRunId ?? `patrol_${startedAt}`,
+          kind: "daily_digest", title: "每日巡检", body,
+          createdAt: new Date().toISOString(), trigger: "scheduled",
+        };
+        // Cleanup can remove the parent run. Feed persistence is optional
+        // here because Dockge keeps its own copy of the merged notification.
+        if (parent) {
+          try {
+            await repository.appendWorkflowNotification(digest);
+          } catch (error) {
+            console.error("[patrol] could not store summary in the activity feed", error);
+          }
+        }
+        try {
+          await sendPushNotifications({ repository: getAccountScopedSettings(accountId, repository), notification: digest });
+        } catch (error) {
+          console.error("[patrol] summary push failed", error);
+        }
+      },
+    });
     await repository.setSetting(LAST_SWEEP_COMPLETED_AT_SETTING_KEY, new Date().toISOString());
-    await pushNotificationsSince(repository, startedAt, completedRunIds);
     return { outcomes: result };
   } catch (error) {
     // The sweep failed before completing — release THIS call's claims (keep the
@@ -2193,6 +2223,7 @@ function seasonMetadataSync(): SeasonMetadataSync | undefined {
     return {
       latestAiredEpisode: target.season.latestAiredEpisode,
       totalEpisodes: target.season.totalEpisodes,
+      title: target.title,
     };
   };
 }
