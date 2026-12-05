@@ -2,10 +2,10 @@ import { NextResponse, type NextRequest } from "next/server";
 import { agentApiGuard } from "./guard";
 import { getOwnerAccountId } from "./owner";
 import { assertNotDemoFromEnv } from "../demo-mode";
-import { acquireLlmPreflightError, getWorkflowRepository } from "../workflow-runtime";
+import { acquireLlmPreflightError, cleanupLibraryWork, getWorkflowRepository } from "../workflow-runtime";
 import { refetchTrackedWork, retryTrackedSeason } from "./library-actions";
 
-export async function handleLibraryAction(request: NextRequest, id: string, action: "retry" | "refetch") {
+export async function handleLibraryAction(request: NextRequest, id: string, action: "retry" | "refetch" | "cleanup") {
   const access = await agentApiGuard(request);
   if (access instanceof NextResponse) return access;
   try { assertNotDemoFromEnv(process.env); }
@@ -20,11 +20,30 @@ export async function handleLibraryAction(request: NextRequest, id: string, acti
   const accountId = access.accountId ?? await getOwnerAccountId();
   const repo = getWorkflowRepository();
   const states = (await repo.listTrackedSeasonStates({ accountId, connectedStorageId: body.storageId ?? null }))
-    .filter((state) => state.season.id === id);
-  const [state] = states;
-  if (!state || states.length !== 1) {
-    return NextResponse.json({ error: states.length ? "请指定作品所在网盘" : "作品已不在媒体库中" },
-      { status: states.length ? 409 : 404 });
+    .filter((state) => state.season.id === id || (action === "cleanup" && state.title.id === id));
+  const targets = action === "cleanup"
+    ? [...new Map(states.map((state) => [JSON.stringify([state.connectedStorageId, state.title.id]), state])).values()]
+    : states;
+  const [state] = targets;
+  if (!state || targets.length !== 1) {
+    return NextResponse.json({ error: targets.length ? "请指定作品所在网盘" : "作品已不在媒体库中" },
+      { status: targets.length ? 409 : 404 });
+  }
+  if (action === "cleanup") {
+    try {
+      const result = state.connectedStorageId
+        ? await cleanupLibraryWork(accountId, state.connectedStorageId, state.title.id)
+        : { status: "quark_unavailable" as const };
+      if (result.status === "cleaned") return NextResponse.json(result);
+      const error = result.status === "busy" ? "作品正在处理，请稍后再清理。"
+        : result.status === "unverified" ? "缺少可核验的夸克文件记录，作品已保留。"
+        : result.status === "not_found" ? "作品已不在媒体库中。"
+        : "清理需要绑定且已登录的夸克网盘。";
+      return NextResponse.json({ error, status: result.status }, { status: result.status === "not_found" ? 404 : 409 });
+    } catch (error) {
+      console.error("[media-cleanup] manual cleanup failed", error);
+      return NextResponse.json({ error: "夸克清理未完成，媒体库记录已保留，可稍后重试。" }, { status: 502 });
+    }
   }
   const preflight = await acquireLlmPreflightError(accountId);
   if (preflight) return NextResponse.json({ error: preflight }, { status: 409 });

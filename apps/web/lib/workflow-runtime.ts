@@ -60,6 +60,8 @@ import {
   sweepOrphanStagingDirs,
   sendPushNotifications,
   cleanupSavedQuarkMedia,
+  cleanupQuarkWork,
+  backfillLibraryCompletions,
   readAutoCleanupSettings,
   createPostgresWorkflowRepositorySync,
   createSqliteWorkflowRepository,
@@ -957,6 +959,7 @@ export async function runStartupMigrations(): Promise<void> {
     if (filled > 0) {
       console.log(`[media-track] backfilled connected_storage_id on ${filled} legacy row(s)`);
     }
+    await backfillLibraryCompletions(getWorkflowRepository());
   } catch (error) {
     console.error(`[media-track] startup migration failed: ${String(error)}`);
   }
@@ -1986,6 +1989,26 @@ export async function runScheduledType3(options?: { force?: boolean }): Promise<
   return whileInFlight(() => runScheduledType3Now(options));
 }
 
+async function resolveQuarkCleanup(accountId: string, storageId: string) {
+  const creds = await getAccountStorageCredentials(accountId, storageId, false);
+  if (!creds || creds.provider !== "quark" || creds.status !== "active" || !creds.rootCid || !creds.cookie) return null;
+  const scopeCids = [creds.rootCid, creds.moviesCid, creds.tvCid, creds.animeCid]
+    .filter((id): id is string => Boolean(id));
+  return {
+    storage: createExecutorForBrand({ provider: "quark", cookie: creds.cookie, scopeCids, env: process.env }),
+    scope: { accountId, connectedStorageId: storageId },
+    protectedDirectories: new Set([...scopeCids, "0"]),
+  };
+}
+
+export async function cleanupLibraryWork(accountId: string, storageId: string, titleId: string) {
+  if (!mayStartRun()) return { status: "busy" as const };
+  const cleanup = await resolveQuarkCleanup(accountId, storageId);
+  if (!cleanup) return { status: "quark_unavailable" as const };
+  if (!mayStartRun()) return { status: "busy" as const };
+  return whileInFlight(() => cleanupQuarkWork({ repository: getWorkflowRepository(), ...cleanup, titleId, now: new Date() }));
+}
+
 async function collectDueMediaCleanup(repository: WorkflowRepository): Promise<Map<string, PatrolCleanup>> {
   const cleaned = new Map<string, PatrolCleanup>();
   if (isDemoMode() || process.env.MEDIA_TRACK_STORAGE_ADAPTER !== "115" || !mayStartRun()) return cleaned;
@@ -2000,16 +2023,10 @@ async function collectDueMediaCleanup(repository: WorkflowRepository): Promise<M
     for (const drive of await repository.listConnectedStorages(accountId)) {
       if (drive.provider !== "quark" || drive.status !== "active" || !drive.rootCid) continue;
       try {
-        const creds = await getAccountStorageCredentials(accountId, drive.id, false);
-        if (!creds || creds.provider !== "quark" || creds.status !== "active" || !creds.rootCid || !creds.cookie) {
-          continue;
-        }
-        const scopeCids = [creds.rootCid, creds.moviesCid, creds.tvCid, creds.animeCid]
-          .filter((id): id is string => Boolean(id));
-        const storage = createExecutorForBrand({ provider: "quark", cookie: creds.cookie, scopeCids, env: process.env });
+        const cleanup = await resolveQuarkCleanup(accountId, drive.id);
+        if (!cleanup) continue;
         titles.push(...await cleanupSavedQuarkMedia({
-          repository, storage, scope: { accountId, connectedStorageId: drive.id },
-          protectedDirectories: new Set([...scopeCids, "0"]),
+          repository, ...cleanup,
           now, days: config.autoCleanupDays,
           onError: (error) => console.error("[media-retention] failed to clean a work", error),
         }));

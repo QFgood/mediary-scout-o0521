@@ -24,6 +24,7 @@ describe("TmdbMetadataProvider", () => {
             name: "翘楚",
             original_name: "翘楚",
             first_air_date: "2026-06-01",
+            status: "Returning Series",
             number_of_episodes: 24,
             overview: "一部很好看的剧。",
             poster_path: "/qiaochu-poster.jpg",
@@ -36,6 +37,7 @@ describe("TmdbMetadataProvider", () => {
               {
                 season_number: 1,
                 episode_count: 24,
+                air_date: "2026-06-01",
               },
             ],
           };
@@ -44,6 +46,7 @@ describe("TmdbMetadataProvider", () => {
           return {
             id: 987,
             season_number: 1,
+            air_date: "2026-06-01",
             episodes: Array.from({ length: 24 }, (_, index) => ({
               episode_number: index + 1,
               name: `Episode ${index + 1}`,
@@ -77,6 +80,9 @@ describe("TmdbMetadataProvider", () => {
         title: "翘楚",
         originalTitle: "翘楚",
         year: 2026,
+        releaseDate: "2026-06-01",
+        tmdbStatus: "Returning Series",
+        seasonAirDates: { 1: "2026-06-01" },
         aliases: [],
         originCountries: [],
         posterPath: "/qiaochu-poster.jpg",
@@ -93,6 +99,7 @@ describe("TmdbMetadataProvider", () => {
         totalEpisodes: 24,
         latestAiredEpisode: 14,
         latestAiredSource: "metadata",
+        firstAirDate: "2026-06-01",
       },
       keyword: "翘楚",
     });

@@ -23,7 +23,7 @@ export interface SavedMediaRecord extends SavedMediaFile {
 export interface MediaCleanupCommit {
   runId: string;
   cleanedAt: string;
-  lastSavedAt: string;
+  lastSavedAt: string | null;
 }
 
 export function tmdbMediaIdentity(id: number, type: string): MediaIdentity {
@@ -89,37 +89,129 @@ function validTimestamp(value: string | null | undefined): value is string {
   return typeof value === "string" && Number.isFinite(Date.parse(value));
 }
 
-export function mediaCompletedAt(states: readonly TrackedSeasonState[], files: SavedMediaRecord[] = []): string | null {
-  const first = states[0];
-  if (!first) return null;
-  const { title } = first;
+export type ReleaseStatus = "upcoming" | "airing" | "completed" | "unknown";
+
+function isUpcoming(title: MediaTitle, now: Date): boolean {
+  return title.anilistStatus === "NOT_YET_RELEASED" ||
+    ["Planned", "In Production", "Post Production", "Rumored"].includes(title.tmdbStatus ?? "") ||
+    isFutureReleaseDate(title.releaseDate, now) || title.year > now.getUTCFullYear();
+}
+
+function isFutureReleaseDate(value: string | null | undefined, now: Date): boolean {
+  return validTimestamp(value) && Date.parse(value) > now.getTime();
+}
+
+export function seasonReleaseStatus(state: TrackedSeasonState, now = new Date()): ReleaseStatus {
+  const { title, season, episodes } = state;
+  if (isUpcoming(title, now) || isFutureReleaseDate(season.firstAirDate ?? title.seasonAirDates?.[season.seasonNumber], now) ||
+      (season.latestAiredEpisode === 0 && episodes.some((episode) => episode.episodeCode === episodeCode(season.seasonNumber, 1) &&
+        isFutureReleaseDate(episode.airDate, now)))) return "upcoming";
   if (title.type === "movie") {
-    const obtained = first.episodes.filter((episode) => episode.obtained);
-    if (!obtained.length) return null;
-    return obtained.map((episode) => episode.obtainedAt).filter(validTimestamp).sort().at(-1)
-      ?? files.map((file) => file.acquiredAt).filter(validTimestamp).sort().at(-1) ?? null;
+    return title.tmdbStatus === "Released" || title.anilistStatus === "FINISHED" ||
+      validTimestamp(title.releaseDate) || episodes.some((episode) => episode.obtained) ? "completed" : "unknown";
   }
-  const catalog = title.tmdbId === null
-    ? title.anilistStatus === "FINISHED" ? { [first.season.seasonNumber]: first.season.totalEpisodes } : null
-    : title.finalSeasonEpisodes;
-  if (!catalog || !Object.keys(catalog).length) return null;
-  const tracked = new Map(states.map((state) => [state.season.seasonNumber, state]));
-  let latest: string | null = null;
-  for (const [number, count] of Object.entries(catalog)) {
-    const state = tracked.get(Number(number));
-    if (!state || count <= 0 || state.season.totalEpisodes !== count || state.season.latestAiredEpisode < count) return null;
-    const episodes = new Map(state.episodes.map((episode) => [episode.episodeCode, episode]));
-    let seasonTime: string | null = null;
-    for (let index = 1; index <= count; index++) {
-      const episode = episodes.get(episodeCode(Number(number), index));
-      if (!episode?.obtained) return null;
-      if (validTimestamp(episode.obtainedAt) && (!seasonTime || episode.obtainedAt > seasonTime)) seasonTime = episode.obtainedAt;
+  if (title.anilistStatus === "RELEASING" && title.tmdbId === null) return "airing";
+  if (episodes.some((episode) => isFutureReleaseDate(episode.airDate, now))) return "airing";
+  if (season.totalEpisodes > 0 && (season.latestAiredEpisode >= season.totalEpisodes ||
+      title.anilistStatus === "FINISHED" || title.tmdbStatus === "Ended" ||
+      title.finalSeasonEpisodes?.[season.seasonNumber] === season.totalEpisodes)) return "completed";
+  if (season.latestAiredEpisode > 0 || title.anilistStatus === "RELEASING") return "airing";
+  return "unknown";
+}
+
+export function workReleaseStatus(states: readonly TrackedSeasonState[], now = new Date()): ReleaseStatus {
+  const state = states[0];
+  if (!state) return "unknown";
+  if (isUpcoming(state.title, now)) return "upcoming";
+  const seasons = states.map((item) => seasonReleaseStatus(item, now));
+  if (state.title.anilistStatus === "RELEASING" || seasons.includes("airing") ||
+      (seasons.includes("upcoming") && seasons.includes("completed"))) return "airing";
+  if (seasons.every((status) => status === "upcoming")) return "upcoming";
+  if (seasons.every((status) => status === "completed")) return "completed";
+  return "unknown";
+}
+
+function completeCoverage(states: readonly TrackedSeasonState[], now: Date, verifiedMovieSave = false): boolean {
+  const first = states[0];
+  if (!first || isUpcoming(first.title, now)) return false;
+  if (first.title.type === "movie") return first.episodes.some((episode) => episode.obtained) || verifiedMovieSave;
+  return states.every((state) => {
+    const { season, episodes } = state;
+    if (seasonReleaseStatus(state, now) !== "completed" || season.totalEpisodes <= 0) return false;
+    const obtained = new Set(episodes.filter((episode) => episode.obtained).map((episode) => episode.episodeCode));
+    if (obtained.size !== season.totalEpisodes) return false;
+    for (let index = 1; index <= season.totalEpisodes; index++) {
+      if (!obtained.has(episodeCode(season.seasonNumber, index))) return false;
     }
-    // An entirely undated season predates acquisition tracking. Do not guess its ordering.
-    if (!seasonTime) return null;
-    if (!latest || seasonTime > latest) latest = seasonTime;
+    return true;
+  });
+}
+
+function latestDate(values: Array<string | null | undefined>): string | null {
+  return values.filter(validTimestamp).map((date) => new Date(date).toISOString()).sort().at(-1) ?? null;
+}
+
+function recordedSeasonCompletion(state: TrackedSeasonState, files: SavedMediaRecord[]) {
+  return latestDate(state.episodes.filter((episode) => episode.obtained).map((episode) => episode.obtainedAt))
+    ?? latestDate(files.filter((file) => file.seasonNumber === state.season.seasonNumber).map((file) => file.acquiredAt))
+    ?? latestDate([state.season.legacyCompletedAt]);
+}
+
+export function mediaCompletedAt(states: readonly TrackedSeasonState[], files: SavedMediaRecord[] = [], now = new Date()): string | null {
+  if (!completeCoverage(states, now)) return null;
+  const dates = states.map((state) => recordedSeasonCompletion(state, files));
+  return dates.every(Boolean) ? latestDate(dates) : null;
+}
+
+export function groupTrackedWorks(states: readonly TrackedSeasonState[]) {
+  const works = new Map<string, TrackedSeasonState[]>();
+  for (const state of states) {
+    const key = trackedWorkKey(state);
+    const group = works.get(key) ?? [];
+    group.push(state);
+    works.set(key, group);
   }
-  return latest;
+  return works;
+}
+
+export function trackedWorkKey(state: TrackedSeasonState): string {
+  return JSON.stringify([state.accountId, state.connectedStorageId, state.title.id]);
+}
+
+export async function backfillMediaCompletion(
+  repository: WorkflowRepository, states: TrackedSeasonState[], files: SavedMediaRecord[], now = new Date(),
+): Promise<string | null> {
+  const first = states[0];
+  const verifiedMovieSave = first?.title.type === "movie" && files.length > 0 &&
+    !first.episodes.some((episode) => episode.obtained) &&
+    (await repository.getLatestAcquisitionRun(first))?.status === "succeeded";
+  if (!completeCoverage(states, now, verifiedMovieSave)) return null;
+  const dates = await Promise.all(states.map(async (state) => {
+    const { season } = state;
+    const recorded = recordedSeasonCompletion(state, files);
+    const run = !recorded ? await repository.getLatestAcquisitionRun(state) : undefined;
+    if (!recorded && state.title.type === "movie" &&
+        run && ["reserved", "failed", "no_coverage"].includes(run.status)) return null;
+    const successful = run?.status === "succeeded" || run?.status === "partial";
+    const date = recorded ?? latestDate([season.updatedAt]) ?? latestDate([successful ? run?.finishedAt : null])
+      ?? latestDate([season.createdAt]) ?? latestDate([successful ? run?.startedAt : null]);
+    // Preserve provenance per season so a later season with unknown dates
+    // cannot inherit an older season's deadline.
+    if (date && !season.legacyCompletedAt && !state.episodes.some((episode) => episode.obtainedAt)) {
+      await repository.backfillSeasonCompletion(state, date);
+    }
+    return date;
+  }));
+  return dates.every(Boolean) ? latestDate(dates) : null;
+}
+
+export async function backfillLibraryCompletions(repository: WorkflowRepository, states?: TrackedSeasonState[]): Promise<void> {
+  for (const group of groupTrackedWorks(states ?? await repository.listAllTrackedSeasonStates()).values()) {
+    const { accountId, connectedStorageId, title } = group[0]!;
+    if (mediaCompletedAt(group) || (title.type !== "movie" && !completeCoverage(group, new Date()))) continue;
+    const files = connectedStorageId ? await repository.listSavedMediaFiles(accountId, connectedStorageId, title.id) : [];
+    await backfillMediaCompletion(repository, group, files);
+  }
 }
 
 export function mediaCleanupSchedule(
@@ -156,94 +248,111 @@ const activeKinds: WorkflowKind[] = [
   "type1_package_init", "type2_init", "type3_monitor", "movie_init", "replace_request", "staging_recovery", "media_cleanup",
 ];
 
-export async function cleanupSavedQuarkMedia(input: {
+interface QuarkCleanupContext {
   repository: WorkflowRepository;
   scope: { accountId: string; connectedStorageId: string };
   storage: Pick<StorageExecutor, "deleteFiles" | "listTree">;
   protectedDirectories: ReadonlySet<string>;
   now: Date;
-  days: number;
-  onError?: (error: unknown) => void;
-}): Promise<string[]> {
-  const { repository, scope, storage, now } = input;
-  const cutoff = new Date(now.getTime() - input.days * 86_400_000).toISOString();
-  const cleanedAt = now.toISOString();
-  const byTitle = new Map<string, TrackedSeasonState[]>();
-  for (const state of await repository.listTrackedSeasonStates(scope)) {
-    const states = byTitle.get(state.title.id) ?? [];
-    states.push(state);
-    byTitle.set(state.title.id, states);
-  }
-  const cleaned: string[] = [];
-  for (const states of byTitle.values()) {
-    const { title, season, episodes } = states[0]!;
-    const readFiles = () => repository.listSavedMediaFiles(scope.accountId, scope.connectedStorageId, title.id);
-    if (!cleanupEligibleAt(await readFiles(), states, cutoff, input.protectedDirectories)) continue;
+}
 
-    const runId = crypto.randomUUID();
-    const workflowRun = {
-      id: runId, trackedSeasonId: season.id, kind: "media_cleanup" as const,
-      status: "running" as const, startedAt: cleanedAt, finishedAt: null, auditEvents: [],
-    };
-    const snapshot = { ...scope, title, season, episodes, workflowRun,
-      resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [] };
-    const reservation = await repository.reserveWorkflowRun({
-      ...snapshot, keepCurrentEpisodes: true, blockIfTitleHasActiveKinds: activeKinds,
-    });
-    if (reservation.status !== "reserved") continue;
-    let committed = false;
+export function hasOwnedCleanupFiles(
+  files: SavedMediaRecord[], states: TrackedSeasonState[], protectedDirectories: ReadonlySet<string>,
+): boolean {
+  return files.length > 0 && !files.some((file) =>
+    !file.fileId || !file.directoryId || file.fileId === file.directoryId ||
+    protectedDirectories.has(file.directoryId) || protectedDirectories.has(file.fileId),
+  ) && states.every((state) => !state.episodes.some((episode) => episode.obtained) ||
+    files.some((file) => file.seasonNumber === state.season.seasonNumber));
+}
+
+export type QuarkCleanupResult =
+  | { status: "cleaned"; title: string; deletedFiles: number; removedSeasons: number; completedAt: string | null; cleanedAt: string }
+  | { status: "not_found" | "busy" | "unverified" | "not_due" };
+
+export async function cleanupQuarkWork(
+  input: QuarkCleanupContext & { titleId: string; cutoff?: string; initialStates?: TrackedSeasonState[] },
+): Promise<QuarkCleanupResult> {
+  const { repository, scope, storage, now } = input;
+  const readStates = async () => (await repository.listTrackedSeasonStates(scope)).filter((item) =>
+    item.title.id === input.titleId && item.connectedStorageId === scope.connectedStorageId);
+  const readFiles = () => repository.listSavedMediaFiles(scope.accountId, scope.connectedStorageId, input.titleId);
+  const check = async (states: TrackedSeasonState[]) => {
+    const files = await readFiles();
+    const completedAt = await backfillMediaCompletion(repository, states, files, now);
+    return { files, completedAt, verified: hasOwnedCleanupFiles(files, states, input.protectedDirectories) };
+  };
+  const states = input.initialStates ?? await readStates();
+  const first = states[0];
+  if (!first) return { status: "not_found" };
+  const initial = await check(states);
+  if (!initial.verified) return { status: "unverified" };
+  if (input.cutoff && (!initial.completedAt || initial.completedAt > input.cutoff)) return { status: "not_due" };
+
+  const { title, season, episodes } = first;
+  const runId = crypto.randomUUID();
+  const cleanedAt = now.toISOString();
+  const workflowRun = { id: runId, trackedSeasonId: season.id, kind: "media_cleanup" as const,
+    status: "running" as const, startedAt: cleanedAt, finishedAt: null, auditEvents: [] };
+  const snapshot = { ...scope, title, season, episodes, workflowRun,
+    resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [] };
+  const reservation = await repository.reserveWorkflowRun({
+    ...snapshot, keepCurrentEpisodes: true, blockIfTitleHasActiveKinds: activeKinds,
+  });
+  if (reservation.status !== "reserved") return { status: reservation.status === "not_tracked" ? "not_found" : "busy" };
+  let committed = false;
+  try {
+    const latest = await readStates();
+    if (!latest.length) return { status: "not_found" };
+    const { files, completedAt, verified } = await check(latest);
+    if (!verified) return { status: "unverified" };
+    if (input.cutoff && (!completedAt || completedAt > input.cutoff)) return { status: "not_due" };
+    const byDirectory = new Map<string, Set<string>>();
+    for (const file of files) {
+      const ids = byDirectory.get(file.directoryId) ?? new Set<string>();
+      ids.add(file.fileId);
+      byDirectory.set(file.directoryId, ids);
+    }
+    let deletedFiles = 0;
+    for (const [directoryId, recordedIds] of byDirectory) {
+      // Quark's scoped executor independently verifies directory ancestry.
+      // Only exact recorded IDs among direct file children are eligible.
+      const present = (await storage.listTree({ directoryId, maxDepth: 1 }))
+        .filter((file) => !file.path.includes("/") && recordedIds.has(file.providerFileId))
+        .map((file) => file.providerFileId);
+      if (!present.length) continue;
+      const { deleted } = await storage.deleteFiles({ directoryId, fileIds: present });
+      if (present.some((id) => !deleted.includes(id))) throw new Error("Quark did not confirm every requested deletion");
+      deletedFiles += present.length;
+    }
+    const result = await repository.untrackTitle(title.tmdbId, scope, title.type === "movie" ? "movie" : "tv",
+      undefined, title.anilistId, { runId, cleanedAt, lastSavedAt: completedAt });
+    if (result.status !== "untracked") throw new Error(`Media cleanup could not remove tracking: ${result.status}`);
+    committed = true;
+    return { status: "cleaned", title: title.title, deletedFiles, removedSeasons: result.removedSeasons, completedAt, cleanedAt };
+  } finally {
+    if (!committed) {
+      await repository.saveWorkflowRunSnapshot({
+        ...snapshot, keepCurrentEpisodes: true, workflowRun: { ...workflowRun, status: "failed", finishedAt: cleanedAt },
+      });
+    }
+  }
+}
+
+export async function cleanupSavedQuarkMedia(
+  input: QuarkCleanupContext & { days: number; onError?: (error: unknown) => void },
+): Promise<string[]> {
+  const cutoff = new Date(input.now.getTime() - input.days * 86_400_000).toISOString();
+  const states = await input.repository.listTrackedSeasonStates(input.scope);
+  const cleaned: string[] = [];
+  for (const group of groupTrackedWorks(states).values()) {
+    const titleId = group[0]!.title.id;
     try {
-      // Recheck after taking the same work lock used by acquisition reservations.
-      const latestStates = (await repository.listTrackedSeasonStates(scope)).filter((state) => state.title.id === title.id);
-      const files = await readFiles();
-      const completedAt = cleanupEligibleAt(files, latestStates, cutoff, input.protectedDirectories);
-      if (!completedAt) continue;
-      const byDirectory = new Map<string, Set<string>>();
-      for (const file of files) {
-        const ids = byDirectory.get(file.directoryId) ?? new Set<string>();
-        ids.add(file.fileId);
-        byDirectory.set(file.directoryId, ids);
-      }
-      for (const [directoryId, recordedIds] of byDirectory) {
-        // Match an exact file id among direct children. The Quark write adapter
-        // also checks the directory scope and refuses directories as file ids.
-        const present = (await storage.listTree({ directoryId, maxDepth: 1 }))
-          .filter((file) => !file.path.includes("/") && recordedIds.has(file.providerFileId))
-          .map((file) => file.providerFileId);
-        if (present.length) {
-          const { deleted } = await storage.deleteFiles({ directoryId, fileIds: present });
-          if (present.some((id) => !deleted.includes(id))) throw new Error("Quark did not confirm every requested deletion");
-        }
-      }
-      const result = await repository.untrackTitle(title.tmdbId, scope, title.type === "movie" ? "movie" : "tv",
-        undefined, title.anilistId, { runId, cleanedAt, lastSavedAt: completedAt });
-      committed = result.status === "untracked";
-      if (committed) cleaned.push(title.title);
-      else throw new Error(`Media cleanup could not remove tracking: ${result.status}`);
+      const result = await cleanupQuarkWork({ ...input, titleId, cutoff, initialStates: group });
+      if (result.status === "cleaned") cleaned.push(result.title);
     } catch (error) {
       input.onError?.(error);
-    } finally {
-      if (!committed) {
-        await repository.saveWorkflowRunSnapshot({
-          ...snapshot, keepCurrentEpisodes: true, workflowRun: { ...workflowRun, status: "failed", finishedAt: cleanedAt },
-        });
-      }
     }
   }
   return cleaned;
-}
-
-function cleanupEligibleAt(
-  files: SavedMediaRecord[], states: TrackedSeasonState[], cutoff: string, protectedDirectories: ReadonlySet<string>,
-): string | null {
-  const completedAt = mediaCompletedAt(states, files);
-  if (!completedAt || completedAt > cutoff || !files.length || files.some((file) =>
-    file.fileId === file.directoryId ||
-    protectedDirectories.has(file.directoryId) || protectedDirectories.has(file.fileId),
-  )) return null;
-  // A season acquired before ownership receipts existed may still contain user
-  // data. Leave its tracking in place unless this work has receipts for that season.
-  if (states.some((state) => state.episodes.some((episode) => episode.obtained) &&
-    !files.some((file) => file.seasonNumber === state.season.seasonNumber))) return null;
-  return completedAt;
 }

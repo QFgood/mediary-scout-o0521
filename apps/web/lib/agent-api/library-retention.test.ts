@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  cleanupSavedQuarkMedia, mediaCompletedAt, mediaCleanupSchedule, tmdbMediaIdentity,
+  backfillLibraryCompletions, backfillMediaCompletion, cleanupSavedQuarkMedia, mediaCompletedAt, mediaCleanupSchedule,
+  seasonReleaseStatus, tmdbMediaIdentity, workReleaseStatus,
   type PersistWorkflowRunSnapshotInput, type StorageExecutor,
 } from "@media-track/workflow";
 import { createSqliteWorkflowRepository } from "../../../../packages/workflow/src/sqlite";
@@ -140,6 +141,7 @@ describe("single-work actions and retention", () => {
       const shared = { repository, scope, storage, days: 30, protectedDirectories: new Set<string>() };
       await repository.saveWorkflowRunSnapshot(first);
       const ongoing = await repository.listTrackedSeasonStates(scope);
+      ongoing[0]!.season.latestAiredEpisode = 1;
       ongoing[0]!.episodes[1] = { ...ongoing[0]!.episodes[1]!, obtained: true, obtainedAt: saved };
       expect(mediaCompletedAt(ongoing)).toBeNull();
       const current = async () => mediaCompletedAt(await repository.listTrackedSeasonStates(scope));
@@ -163,6 +165,10 @@ describe("single-work actions and retention", () => {
       if (type === "tv") {
         const incompleteCatalog = await repository.listTrackedSeasonStates(scope);
         incompleteCatalog[0]!.title.finalSeasonEpisodes = { 1: 2, 2: 1 };
+        expect(mediaCompletedAt(incompleteCatalog)).toBe(completedAt);
+        const firstState = incompleteCatalog[0]!;
+        incompleteCatalog.push({ ...firstState, season: { ...firstState.season, seasonNumber: 2, latestAiredEpisode: 0 },
+          episodes: [] });
         expect(mediaCompletedAt(incompleteCatalog)).toBeNull();
       }
       const schedule = mediaCleanupSchedule(await current(), settings, new Date(completedAt));
@@ -179,6 +185,57 @@ describe("single-work actions and retention", () => {
     } finally {
       repository.close();
     }
+  });
+
+  it("persists startup and read-time backfills for an old movie and all tracked seasons of a Returning Series", async () => {
+    const repository = createSqliteWorkflowRepository({ path: ":memory:" });
+    try {
+      const movie = work(40, { movie: true, obtained: true });
+      movie.workflowRun.finishedAt = null;
+      movie.season.updatedAt = saved;
+      movie.season.createdAt = "2025-01-01T00:00:00Z";
+      await repository.saveWorkflowRunSnapshot(movie);
+      await backfillLibraryCompletions(repository);
+      const movieStates = (await repository.listTrackedSeasonStates(scope)).filter((state) => state.title.id === movie.title.id);
+      expect(movieStates[0]?.season.legacyCompletedAt).toBe(saved);
+      expect(mediaCleanupSchedule(mediaCompletedAt(movieStates), { enabled: true, autoCleanupDays: 30 }, new Date(saved)))
+        .toMatchObject({ completedAt: saved, scheduledCleanupAt: due.toISOString(), cleanupRemainingDays: 30 });
+
+      const one = work(41, { obtained: true });
+      one.title.tmdbStatus = "Returning Series";
+      one.workflowRun.finishedAt = null;
+      one.season.createdAt = "2026-10-01T00:00:00Z";
+      one.episodes[1]!.obtained = true;
+      await repository.saveWorkflowRunSnapshot(one);
+      const two = structuredClone(one);
+      two.season = { ...two.season, id: "second-season", seasonNumber: 2, updatedAt: saved };
+      two.workflowRun = { ...two.workflowRun, id: "second-run", trackedSeasonId: two.season.id };
+      two.episodes = two.episodes.map((episode) => ({ ...episode, trackedSeasonId: two.season.id, episodeCode: episode.episodeCode.replace("S01", "S02") }));
+      await repository.saveWorkflowRunSnapshot(two);
+
+      const lookup = await loadLibrarySearch(repository, scope.accountId, scope.connectedStorageId);
+      expect(await lookup(tmdbMediaIdentity(41, "tv"))).toMatchObject({ lastSavedAt: saved });
+      const group = (await repository.listTrackedSeasonStates(scope)).filter((state) => state.title.id === one.title.id);
+      expect(group.map((state) => state.season.legacyCompletedAt).sort()).toEqual(["2026-10-01T00:00:00.000Z", saved]);
+      expect(workReleaseStatus(group)).toBe("completed");
+      expect(mediaCleanupSchedule(mediaCompletedAt(group), { enabled: true, autoCleanupDays: 30 }, new Date(saved)))
+        .toMatchObject({ completedAt: saved, scheduledCleanupAt: due.toISOString(), cleanupRemainingDays: 30 });
+      group[1]!.episodes[0]!.obtained = false;
+      expect(await backfillMediaCompletion(repository, group, [])).toBeNull();
+    } finally {
+      repository.close();
+    }
+  });
+
+  it.each([
+    { anilistStatus: "NOT_YET_RELEASED" }, { tmdbStatus: "Planned" }, { year: 2027 },
+  ])("maps a reservation to upcoming from %j even if the legacy season said completed", (metadata) => {
+    const snapshot = work(42, { movie: true });
+    const state = { ...scope, title: { ...snapshot.title, ...metadata },
+      season: { ...snapshot.season, status: "completed" as const }, episodes: snapshot.episodes };
+    expect(seasonReleaseStatus(state, due)).toBe("upcoming");
+    expect(workReleaseStatus([state], due)).toBe("upcoming");
+    expect(mediaCompletedAt([state], [], due)).toBeNull();
   });
 
 });

@@ -661,7 +661,10 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     this.db
       .prepare(
         "INSERT INTO tracked_seasons (id, media_title_id, account_id, connected_storage_id, payload) VALUES (?, ?, ?, ?, ?) " +
-          "ON CONFLICT (id, connected_storage_id) DO UPDATE SET media_title_id = excluded.media_title_id, payload = excluded.payload",
+          "ON CONFLICT (id, connected_storage_id) DO UPDATE SET media_title_id = excluded.media_title_id, " +
+          "payload = CASE WHEN json_extract(excluded.payload, '$.legacyCompletedAt') IS NULL " +
+          "AND json_extract(tracked_seasons.payload, '$.legacyCompletedAt') IS NOT NULL THEN " +
+          "json_set(excluded.payload, '$.legacyCompletedAt', json_extract(tracked_seasons.payload, '$.legacyCompletedAt')) ELSE excluded.payload END",
       )
       .run(season.id, season.mediaTitleId, accountId, connectedStorageId, JSON.stringify(season));
   }
@@ -1186,7 +1189,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
 
         if (cleanup) {
           this.db.prepare(`DELETE FROM media_saved_files WHERE account_id = ? AND storage_id = ? AND title_key = ?`).run(accountId, storageValue, titleKey);
-          for (const identity of mediaIdentities(states)) {
+          for (const identity of cleanup.lastSavedAt ? mediaIdentities(states) : []) {
             this.db.prepare(`INSERT INTO media_save_history (account_id, source, external_id, last_saved_at, cleaned_at, title, media_type, completion_verified)
         VALUES (?, ?, ?, ?, ?, ?, ?, 1) ON CONFLICT (account_id, source, external_id) DO UPDATE SET
         last_saved_at = excluded.last_saved_at, cleaned_at = excluded.cleaned_at, title = excluded.title,
@@ -1237,6 +1240,12 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     })();
   }
 
+  async backfillSeasonCompletion(state: TrackedSeasonState, date: string): Promise<void> {
+    this.db.prepare("UPDATE tracked_seasons SET payload = json_set(payload, '$.legacyCompletedAt', ?) " +
+      "WHERE id = ? AND account_id = ? AND connected_storage_id = ? AND json_extract(payload, '$.legacyCompletedAt') IS NULL")
+      .run(date, state.season.id, state.accountId, state.connectedStorageId ?? UNSCOPED_STORAGE);
+  }
+
   async getLatestAcquisitionRun(state: TrackedSeasonState): Promise<WorkflowRun | undefined> {
     const runs = this.selectWorkflowRuns(state.season.id, state.connectedStorageId ?? UNSCOPED_STORAGE);
     return runs.filter((run) => ["type1_package_init", "type2_init", "type3_monitor", "movie_init", "replace_request"].includes(run.kind))
@@ -1257,26 +1266,27 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
           scopeMatches(scope, row.accountId, row.connectedStorageId),
       )
       .sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
-    if (!latest) {
-      return null;
-    }
-    return this.trackedSeasonStateFromRun(latest);
+    if (latest) return this.trackedSeasonStateFromRun(latest);
+    return this.trackedSeasonRows().filter((row) => row.trackedSeasonId === trackedSeasonId &&
+      scopeMatches(scope, row.accountId, row.connectedStorageId)).map((row) => this.trackedSeasonStateFromRun(row))[0] ?? null;
   }
 
   async listTrackedSeasonStates(scopeArg?: ScopeArg): Promise<TrackedSeasonState[]> {
     const scope = normalizeScope(scopeArg);
-    return this.latestRunPerSeason(
-      this.scopedRunRows().filter((row) => scopeMatches(scope, row.accountId, row.connectedStorageId)),
-    )
-      .map((row) => this.trackedSeasonStateFromRun(row))
-      .sort(compareTrackedSeasonStates);
+    return this.trackedSeasonRows().filter((row) => scopeMatches(scope, row.accountId, row.connectedStorageId))
+      .map((row) => this.trackedSeasonStateFromRun(row)).sort(compareTrackedSeasonStates);
   }
 
   async listAllTrackedSeasonStates(): Promise<TrackedSeasonState[]> {
-    // Cross-account (no scope filter): each state carries its own accountId/storage.
-    return this.latestRunPerSeason(this.scopedRunRows())
-      .map((row) => this.trackedSeasonStateFromRun(row))
-      .sort(compareTrackedSeasonStates);
+    return this.trackedSeasonRows().map((row) => this.trackedSeasonStateFromRun(row)).sort(compareTrackedSeasonStates);
+  }
+
+  private trackedSeasonRows() {
+    const rows = this.db.prepare("SELECT id, account_id, connected_storage_id FROM tracked_seasons").all() as Array<{ id: string; account_id: string; connected_storage_id: string }>;
+    return rows.filter((row) => !isStagingJanitorId(row.id)).map((row) => ({
+      trackedSeasonId: row.id, accountId: row.account_id,
+      connectedStorageId: row.connected_storage_id === UNSCOPED_STORAGE ? null : row.connected_storage_id,
+    }));
   }
 
   async listEpisodeStates(trackedSeasonId: string, scopeArg?: ScopeArg): Promise<EpisodeState[]> {

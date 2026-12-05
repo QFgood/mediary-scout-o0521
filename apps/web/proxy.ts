@@ -49,7 +49,8 @@ export function proxy(request: NextRequest): NextResponse {
   if (!gated) {
     return NextResponse.next();
   }
-  if (HANDLER_GUARDED_API_PREFIXES.some((prefix) => request.nextUrl.pathname.startsWith(prefix))) {
+  if (HANDLER_GUARDED_API_PREFIXES.some((prefix) => request.nextUrl.pathname.startsWith(prefix)) ||
+      /^\/api\/library\/[^/]+\/cleanup$/.test(request.nextUrl.pathname)) {
     return NextResponse.next();
   }
   const hasSession = Boolean(request.cookies.get(SESSION_COOKIE_NAME)?.value);

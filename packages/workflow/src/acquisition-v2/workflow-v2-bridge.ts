@@ -56,6 +56,7 @@ export interface V2BridgeSeasonIntent {
    *  that still has a real gap. Kept only so callers can pass their row through. */
   status?: SeasonStatus;
   metadataOrigin?: TrackedSeason["metadataOrigin"];
+  firstAirDate?: string;
   latestAiredSource?: TrackedSeason["latestAiredSource"];
 }
 
@@ -225,6 +226,7 @@ function bridgeSeason(input: {
     latestAiredEpisode: intent.latestAiredEpisode,
     latestAiredSource: intent.latestAiredSource ?? "metadata",
     ...(intent.metadataOrigin ? { metadataOrigin: intent.metadataOrigin } : {}),
+    ...(intent.firstAirDate ? { firstAirDate: intent.firstAirDate } : {}),
   };
 
   return { season, episodes };

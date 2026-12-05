@@ -1089,7 +1089,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
 
       if (cleanup) {
         await client.query(`DELETE FROM media_saved_files WHERE account_id = $1 AND storage_id = $2 AND title_key = $3`, [workScope.accountId, storageValue, workScope.titleKey]);
-        for (const identity of mediaIdentities(states)) {
+        for (const identity of cleanup.lastSavedAt ? mediaIdentities(states) : []) {
           await client.query(`INSERT INTO media_save_history (account_id, source, external_id, last_saved_at, cleaned_at, title, media_type, completion_verified)
         VALUES ($1, $2, $3, $4, $5, $6, $7, 1) ON CONFLICT (account_id, source, external_id) DO UPDATE SET
         last_saved_at = excluded.last_saved_at, cleaned_at = excluded.cleaned_at, title = excluded.title,
@@ -1144,6 +1144,13 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       await this.upsertWorkflowRun(client, retriedWorkflowRun(run, new Date().toISOString()));
       return { status: "retried" as const };
     });
+  }
+
+  async backfillSeasonCompletion(state: TrackedSeasonState, date: string): Promise<void> {
+    await this.ensureSchema();
+    await this.pool.query("UPDATE tracked_seasons SET payload = jsonb_set(payload, '{legacyCompletedAt}', to_jsonb($1::text)) " +
+      "WHERE id = $2 AND account_id = $3 AND connected_storage_id = $4 AND payload->>'legacyCompletedAt' IS NULL",
+    [date, state.season.id, state.accountId, state.connectedStorageId ?? UNSCOPED_STORAGE]);
   }
 
   async getLatestAcquisitionRun(state: TrackedSeasonState): Promise<WorkflowRun | undefined> {
@@ -2207,7 +2214,9 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     // conflict (ownership + workspace are immutable; re-saves only update payload).
     await client.query(
       "INSERT INTO tracked_seasons (id, media_title_id, account_id, connected_storage_id, payload) VALUES ($1, $2, $3, $4, $5::jsonb) " +
-        "ON CONFLICT (id, connected_storage_id) DO UPDATE SET media_title_id = EXCLUDED.media_title_id, payload = EXCLUDED.payload",
+        "ON CONFLICT (id, connected_storage_id) DO UPDATE SET media_title_id = EXCLUDED.media_title_id, " +
+        "payload = CASE WHEN EXCLUDED.payload->>'legacyCompletedAt' IS NULL AND tracked_seasons.payload->>'legacyCompletedAt' IS NOT NULL THEN " +
+        "jsonb_set(EXCLUDED.payload, '{legacyCompletedAt}', tracked_seasons.payload->'legacyCompletedAt') ELSE EXCLUDED.payload END",
       [season.id, season.mediaTitleId, accountId, connectedStorageId, json(season)],
     );
   }

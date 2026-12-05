@@ -1,3 +1,4 @@
+import { ManualCleanupToast } from "../components/manual-cleanup-button";
 import { SavedDateBadge } from "../components/saved-date-badge";
 import { DEFAULT_ACCOUNT_ID, tmdbMediaIdentity } from "@media-track/workflow";
 import { loadLibrarySearch } from "../lib/agent-api/library-search";
@@ -142,6 +143,7 @@ async function HomeSurface({
           </section></SearchLoadBoundary>
         ) : (
           <>
+            {params.cleaned === "1" && <ManualCleanupToast />}
             <DemoSessionLibrary />
             <Suspense fallback={<LibrarySurfaceSkeleton />}>
               <LibrarySurface mediaType={mediaType} filter={filter} storageId={storageId} />

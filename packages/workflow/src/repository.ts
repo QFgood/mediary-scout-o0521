@@ -367,6 +367,7 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
     workflowRunId: string,
     scope?: ScopeArg,
   ): Promise<{ status: "retried" | "not_retriable" }>;
+  backfillSeasonCompletion(state: TrackedSeasonState, date: string): Promise<void>;
   getLatestAcquisitionRun(state: TrackedSeasonState): Promise<WorkflowRun | undefined>;
   getTrackedSeasonState(trackedSeasonId: string, scope?: ScopeArg): Promise<TrackedSeasonState | null>;
   listTrackedSeasonStates(scope?: ScopeArg): Promise<TrackedSeasonState[]>;
@@ -1108,6 +1109,8 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
 
     }
     const bucketKey = seasonScopeKey(cloned.season.id, cloned.connectedStorageId);
+    const fallback = this.latestSeasonRecordSync(cloned.season.id, cloned.connectedStorageId)?.season.legacyCompletedAt;
+    if (fallback && !cloned.season.legacyCompletedAt) cloned.season.legacyCompletedAt = fallback;
     if (keepCurrentEpisodes === true) {
       const current = this.episodesBySeason.get(bucketKey);
       if (current) cloned.episodes = cloneWorkflowValue(current);
@@ -1187,6 +1190,8 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     cloned.accountId = cloned.accountId ?? DEFAULT_ACCOUNT_ID;
     cloned.connectedStorageId = storageValue;
     const bucketKey = seasonScopeKey(cloned.season.id, storageValue);
+    const fallback = this.latestSeasonRecordSync(cloned.season.id, cloned.connectedStorageId)?.season.legacyCompletedAt;
+    if (fallback && !cloned.season.legacyCompletedAt) cloned.season.legacyCompletedAt = fallback;
     if (input.keepCurrentEpisodes === true) {
       // Tracking here is the latest run record of the (season, drive) plus its episode
       // bucket: this run's record carries the CURRENT title, season and episodes (not the
@@ -1553,12 +1558,12 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     if (cleanup) {
       this.savedMedia.delete(JSON.stringify([work.accountId, scope.connectedStorageId, work.titleKey]));
       const history = this.mediaHistory.get(work.accountId) ?? new Map<string, MediaSaveHistory>();
-      for (const identity of mediaIdentities(states)) {
+      for (const identity of cleanup.lastSavedAt ? mediaIdentities(states) : []) {
         const key = JSON.stringify([identity.source, identity.externalId]);
         const entry = history.get(key);
-        if (!entry?.completionVerified || entry.lastSavedAt <= cleanup.lastSavedAt) {
+        if (!entry?.completionVerified || entry.lastSavedAt <= cleanup.lastSavedAt!) {
           history.set(key, { ...identity, title: states[0]!.title.title, mediaType: states[0]!.title.type,
-            lastSavedAt: cleanup.lastSavedAt, cleanedAt: cleanup.cleanedAt, completionVerified: 1 });
+            lastSavedAt: cleanup.lastSavedAt!, cleanedAt: cleanup.cleanedAt, completionVerified: 1 });
         }
       }
       this.mediaHistory.set(work.accountId, history);
@@ -1592,6 +1597,15 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       workflowRun: retriedWorkflowRun(stored.workflowRun, new Date().toISOString()),
     });
     return { status: "retried" };
+  }
+
+  async backfillSeasonCompletion(state: TrackedSeasonState, date: string): Promise<void> {
+    for (const snapshot of this.workflowRuns.values()) {
+      if (snapshot.accountId === state.accountId && (snapshot.connectedStorageId ?? null) === state.connectedStorageId &&
+        snapshot.season.id === state.season.id && !snapshot.season.legacyCompletedAt) {
+        snapshot.season = { ...snapshot.season, legacyCompletedAt: date };
+      }
+    }
   }
 
   async getLatestAcquisitionRun(state: TrackedSeasonState): Promise<WorkflowRun | undefined> {
