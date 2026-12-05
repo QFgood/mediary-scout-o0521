@@ -1,3 +1,5 @@
+import { revalidatePath } from "next/cache";
+import { AUTO_CLEANUP_SETTING, readAutoCleanupSettings, validCleanupDays } from "@media-track/workflow";
 import { driveConnectionBadge } from "../../lib/settings-badge";
 import { maskProviderUid } from "../../lib/mask-provider-uid";
 import { connection } from "next/server";
@@ -45,6 +47,7 @@ import {
   getAccountConnectedStorages,
   getAccountScopedSettings,
   getCurrentAccountId,
+  requireAuthenticatedAccountId,
   getCurrentAccountSummary,
   isMultiUserEnabled,
   listManagedAccounts,
@@ -80,7 +83,7 @@ import {
   resolveIsDesktop,
 } from "../../lib/workflow-runtime";
 import { brandSupportsProwlarr, brandsSupportingProwlarr, FREE_LLM_PRESET, getStorageBrand, isFreeLlmPreset, isRegisteredStorageProvider } from "@media-track/workflow";
-import { isDemoMode } from "../../lib/demo-mode";
+import { assertNotDemoFromEnv, isDemoMode } from "../../lib/demo-mode";
 
 export default function SettingsPage({
   searchParams,
@@ -162,6 +165,7 @@ export default function SettingsPage({
                   <Suspense fallback={<div className="skeleton skeleton-heading" />}>
                     <DailySweepSection />
                   </Suspense>
+                  <Suspense fallback={null}><AutoMediaCleanupSection /></Suspense>
                   <Suspense fallback={<div className="skeleton skeleton-heading" />}>
                     <PushNotificationSection />
                   </Suspense>
@@ -795,6 +799,36 @@ async function Pan115Section() {
         <TriangleAlert size={12} aria-hidden style={{ verticalAlign: "-2px", marginRight: 4 }} />
         同一网盘账号勿在多个账号或多个实例绑定，易触发风控；每个网盘账号在本实例内只能归属一个用户。
       </p>
+    </section>
+  );
+}
+
+async function saveAutoMediaCleanup(form: FormData): Promise<void> {
+  "use server";
+  assertNotDemoFromEnv(process.env);
+  const accountId = await requireAuthenticatedAccountId();
+  const autoCleanupDays = Number(form.get("days"));
+  if (!validCleanupDays(autoCleanupDays)) throw new Error("自动清理天数必须为 1 到 365 的整数");
+  await getWorkflowRepository().setAccountSetting(accountId, AUTO_CLEANUP_SETTING,
+    JSON.stringify({ enabled: form.get("enabled") === "on", autoCleanupDays }));
+  revalidatePath("/settings");
+}
+
+async function AutoMediaCleanupSection() {
+  await connection();
+  if (isDemoMode()) return null;
+  const config = await readAutoCleanupSettings(getAccountScopedSettings(await getCurrentAccountId()));
+  return (
+    <section className="panel" style={{ maxWidth: 720, marginTop: 24 }}>
+      <div className="panel-header"><div>
+        <h2 className="panel-title">夸克网盘自动清理</h2>
+        <p className="panel-note">每日清理到期的巡影转存文件及媒体库记录，保留上次保存日期。只有记录了转存文件 ID 的作品才参与清理。</p>
+      </div></div>
+      <form action={saveAutoMediaCleanup} style={{ display: "flex", flexWrap: "wrap", gap: 16, alignItems: "center" }}>
+        <label><input type="checkbox" name="enabled" defaultChecked={config.enabled} /> 开启自动清理</label>
+        <label>保留天数 <input type="number" name="days" min={1} max={365} required defaultValue={config.autoCleanupDays} /></label>
+        <button className="primary-button" type="submit">保存</button>
+      </form>
     </section>
   );
 }

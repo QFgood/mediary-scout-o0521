@@ -1,0 +1,119 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  cleanupSavedQuarkMedia, tmdbMediaIdentity,
+  type PersistWorkflowRunSnapshotInput, type StorageExecutor,
+} from "@media-track/workflow";
+import { createSqliteWorkflowRepository } from "../../../../packages/workflow/src/sqlite";
+import { refetchTrackedWork, retryTrackedSeason } from "./library-actions";
+import { loadLibrarySearch } from "./library-search";
+
+const scope = { accountId: "account", connectedStorageId: "quark" };
+const saved = "2026-11-05T02:00:00.000Z";
+const due = new Date("2026-12-05T02:00:00.000Z");
+
+function work(id: number, options: { movie?: boolean; obtained?: boolean; owned?: boolean } = {}): PersistWorkflowRunSnapshotInput {
+  const { movie = false, obtained = false, owned = false } = options;
+  const key = `title-${id}`;
+  const seasonId = `${key}-season`;
+  const runId = `run-${id}`;
+  const episode = (code: string, hasFile: boolean) => ({
+    trackedSeasonId: seasonId, episodeCode: code, airDate: "2026-10-20", title: code,
+    airStatus: "aired" as const, obtained: hasFile, metadataStatus: "confirmed" as const,
+    verifiedFileIds: hasFile ? ["owned"] : [],
+  });
+  return {
+    ...scope,
+    title: { id: key, tmdbId: id, type: movie ? "movie" : "tv", title: key, originalTitle: key, year: 2026, aliases: [] },
+    season: {
+      id: seasonId, mediaTitleId: key, seasonNumber: movie ? 0 : 1, status: "active",
+      storageDirectoryId: "target", totalEpisodes: movie ? 1 : 2, latestAiredEpisode: movie ? 1 : 2,
+      qualityPreference: "4K", latestAiredSource: "metadata",
+    },
+    episodes: movie ? [episode("S00E01", obtained)] : [episode("S01E01", obtained), episode("S01E02", false)],
+    workflowRun: { id: runId, kind: movie ? "movie_init" : "type2_init", trackedSeasonId: seasonId,
+      startedAt: saved, finishedAt: saved, status: obtained ? "succeeded" : "failed", auditEvents: [] },
+    notifications: [], decisions: [],
+    resourceSnapshots: owned ? [{ id: `snapshot-${id}`, provider: "test", keyword: key, createdAt: saved, candidates: [
+      { id: `candidate-${id}`, snapshotId: `snapshot-${id}`, index: 0, type: "quark", title: key, source: "test", providerPayload: {} },
+    ] }] : [],
+    transferAttempts: owned ? [{
+      id: `transfer-${id}`, workflowRunId: runId, candidateId: `candidate-${id}`, providerMessage: "",
+      status: "succeeded", materializedFileIds: ["owned"],
+      savedQuarkFiles: [{ fileId: "owned", directoryId: "target", acquiredAt: saved }],
+    }] : [],
+  };
+}
+
+describe("single-work actions and retention", () => {
+  it("queues only the selected season, preserves obtained episodes, and queues its Agent feedback", async () => {
+    const repository = createSqliteWorkflowRepository({ path: ":memory:" });
+    try {
+      const selected = work(42, { obtained: true });
+      await repository.saveWorkflowRunSnapshot(selected);
+      await repository.saveWorkflowRunSnapshot(work(43));
+      const state = (await repository.getTrackedSeasonState(selected.season.id, scope))!;
+      expect(await retryTrackedSeason(repository, state)).toMatchObject({ status: "queued" });
+      const runs = await repository.listActiveWorkflowRuns(scope);
+      expect(runs.map((run) => [run.title.tmdbId, run.workflowRun.kind, run.obtainedEpisodes]))
+        .toEqual([[42, "type2_init", ["S01E01"]]]);
+      expect(await retryTrackedSeason(repository, state)).toMatchObject({ status: "already_running" });
+      const other = work(44, { obtained: true, movie: true });
+      await repository.saveWorkflowRunSnapshot(other);
+      const movie = (await repository.getTrackedSeasonState(other.season.id, scope))!;
+      expect(await refetchTrackedWork(repository, movie, "无中字")).toMatchObject({ status: "queued" });
+      expect((await repository.listActiveWorkflowRuns(scope)).map((run) => run.workflowRun.kind)).toContain("replace_request");
+    } finally {
+      repository.close();
+    }
+  });
+
+  it("keeps Quark tracking and the save date through workflow history pruning", async () => {
+    const repository = createSqliteWorkflowRepository({ path: ":memory:" });
+    try {
+      const film = work(11, { movie: true, obtained: true, owned: true });
+      await repository.saveWorkflowRunSnapshot(film);
+      await repository.pruneFinishedWorkflowRuns(due.toISOString());
+      expect(await repository.getTrackedSeasonState(film.season.id, scope)).not.toBeNull();
+      expect(await repository.listMediaSaveHistory(scope.accountId)).toMatchObject([{ lastSavedAt: saved }]);
+    } finally {
+      repository.close();
+    }
+  });
+
+  it("at 30 days, deletes only verified Quark files, keeps history, and restores the search acquire state", async () => {
+    const repository = createSqliteWorkflowRepository({ path: ":memory:" });
+    try {
+      const film = work(11, { movie: true, obtained: true, owned: true });
+      const legacy = work(12, { movie: true, obtained: true });
+      await repository.saveWorkflowRunSnapshot(film);
+      await repository.saveWorkflowRunSnapshot(legacy);
+      const identity = tmdbMediaIdentity(11, "movie");
+      const before = await loadLibrarySearch(repository, scope.accountId, scope.connectedStorageId);
+      expect(await before(identity)).toEqual({ libraryStatus: "acquired", lastSavedAt: saved });
+      const storage = {
+        listTree: vi.fn<StorageExecutor["listTree"]>().mockResolvedValue([
+          { providerFileId: "owned", path: "saved.mkv", sizeBytes: 100 },
+          { providerFileId: "other", path: "personal.mkv", sizeBytes: 200 },
+        ]),
+        deleteFiles: vi.fn<StorageExecutor["deleteFiles"]>(async ({ fileIds }) => ({ deleted: fileIds })),
+      };
+      const shared = { repository, scope, storage, days: 30, protectedDirectories: new Set(["ROOT", "0"]) };
+      expect(await cleanupSavedQuarkMedia({ ...shared, now: new Date(due.getTime() - 1) })).toBe(0);
+      expect(storage.deleteFiles).not.toHaveBeenCalled();
+      expect(await cleanupSavedQuarkMedia({ ...shared, now: due, protectedDirectories: new Set(["target"]) })).toBe(0);
+      expect(storage.listTree).not.toHaveBeenCalled();
+      expect(await cleanupSavedQuarkMedia({ ...shared, now: due })).toBe(1);
+      expect(storage.deleteFiles).toHaveBeenCalledExactlyOnceWith({ directoryId: "target", fileIds: ["owned"] });
+      expect(await repository.getTrackedSeasonState(film.season.id, scope)).toBeNull();
+      expect(await repository.getTrackedSeasonState(legacy.season.id, scope)).not.toBeNull();
+      expect(await repository.listMediaSaveHistory(scope.accountId)).toEqual([
+        expect.objectContaining({ source: "tmdb", externalId: "movie:11", lastSavedAt: saved, cleanedAt: due.toISOString() }),
+      ]);
+      const after = await loadLibrarySearch(repository, scope.accountId, scope.connectedStorageId);
+      expect(await after(identity)).toEqual({ libraryStatus: "none", lastSavedAt: saved });
+      expect(await after(tmdbMediaIdentity(11, "tv"))).toEqual({ libraryStatus: "none", lastSavedAt: null });
+    } finally {
+      repository.close();
+    }
+  });
+});

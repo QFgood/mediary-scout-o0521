@@ -589,6 +589,16 @@ p {
   flex: 1;
 }
 
+.candidate-saved-date {
+  align-self: flex-end;
+  padding: 3px 8px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  opacity: .74;
+  font-size: .75rem;
+  font-variant-numeric: tabular-nums;
+}
+
 .candidate-title-row {
   display: flex;
   justify-content: space-between;

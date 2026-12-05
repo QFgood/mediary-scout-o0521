@@ -18,6 +18,7 @@ interface FakeFile {
 function makeFakeClient(opts?: {
   share?: { items: Array<{ fid: string; share_fid_token: string; file_name: string; dir: boolean; size: number }> };
   shareTokenError?: Error;
+  saveReceipt?: string[];
 }) {
   const files = new Map<string, FakeFile>();
   const calls: string[] = [];
@@ -66,8 +67,9 @@ function makeFakeClient(opts?: {
       }
       return "TASK1";
     },
-    async pollTask() {
+    async pollTask(_id: string, options?: { onSaved?: (ids: string[]) => void }) {
       calls.push("pollTask");
+      if (opts?.saveReceipt) options?.onSaved?.(opts.saveReceipt);
       return true;
     },
     async deleteFiles(fids: string[]) {
@@ -112,6 +114,22 @@ function shareCandidate(url: string, password = ""): ResourceCandidate {
 }
 
 describe("QuarkStorageExecutor", () => {
+  it("records task-confirmed IDs and excludes preexisting files and unrelated uploads", async () => {
+    const { client, files } = makeFakeClient({
+      share: { items: [
+        { fid: "saved", share_fid_token: "t1", file_name: "movie.mkv", dir: false, size: 500 },
+        { fid: "unconfirmed", share_fid_token: "t2", file_name: "other.mkv", dir: false, size: 500 },
+      ] },
+      saveReceipt: ["saved", "existing", "ROOT"],
+    });
+    files.set("existing", { fid: "existing", file_name: "personal.mkv", dir: false, size: 500, pdir_fid: "STAGE" });
+    const attempt = await quarkExecutor(client).transfer({
+      workflowRunId: "retention", directoryId: "STAGE", candidate: shareCandidate("https://pan.quark.cn/s/abc123"),
+    });
+    expect(attempt.materializedFileIds).toEqual(["saved", "unconfirmed"]);
+    expect(attempt.quarkSaveReceipt).toEqual({ fileIds: ["saved"], acquiredAt: expect.any(String) });
+  });
+
   it("transfer runs token→detail→save→poll and reports the materialized file", async () => {
     const { client, calls } = makeFakeClient({
       share: { items: [{ fid: "shared_mkv", share_fid_token: "t1", file_name: "Movie.2020.1080p.mkv", dir: false, size: 5_000_000_000 }] },

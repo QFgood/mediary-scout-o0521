@@ -640,9 +640,23 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   // same AcquisitionOutcome shape the old serial path persisted. No episode
   // mapping (§1.13): the decision records what was selected/observed, not a
   // fileId↔episode map.
-  const transferAttempts = storage.attempts().map((attempt) => {
+  const attempts = storage.attempts();
+  const acquiredAtById = new Map(attempts.flatMap(({ quarkSaveReceipt }) =>
+    quarkSaveReceipt?.fileIds.map((id) => [id, quarkSaveReceipt.acquiredAt] as const) ?? []));
+  const savedQuarkFiles = request.storageProvider === "quark" && !request.stagingRecovery
+    ? await sandbox.savedQuarkFiles(acquiredAtById).catch((error: unknown) => {
+      console.warn("[media-retention] could not verify saved Quark files", error);
+      return [];
+    })
+    : [];
+  const savedById = new Map(savedQuarkFiles.map((file) => [file.fileId, file]));
+  const transferAttempts = attempts.map(({ quarkSaveReceipt, ...attempt }) => {
+    const saved = (quarkSaveReceipt?.fileIds ?? []).flatMap((id) => {
+      const file = savedById.get(id);
+      return file ? [file] : [];
+    });
     const fate = sandbox.materializedFateOf(attempt.materializedFileIds);
-    return fate ? { ...attempt, fate } : attempt;
+    return { ...attempt, ...(fate ? { fate } : {}), ...(saved.length ? { savedQuarkFiles: saved } : {}) };
   });
   const resourceSnapshots = provider.snapshots();
 

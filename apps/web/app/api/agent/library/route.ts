@@ -1,3 +1,4 @@
+import { trackedAcquiredAt } from "../../../../lib/agent-api/library-search";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { agentApiGuard } from "../../../../lib/agent-api/guard";
 import { getOwnerAccountId } from "../../../../lib/agent-api/owner";
@@ -13,16 +14,21 @@ export async function GET(request: NextRequest) {
   const storageId = new URL(request.url).searchParams.get("storageId");
   const scope = { accountId, connectedStorageId: storageId || null };
 
-  const states = await getWorkflowRepository().listTrackedSeasonStates(
+  const repository = getWorkflowRepository();
+  const states = await repository.listTrackedSeasonStates(
     storageId ? scope : accountId,
   );
 
-  const items = states.map((state) => {
+  const items = await Promise.all(states.map(async (state) => {
     const airedMissing = state.episodes.filter(
       (episode) => episode.airStatus === "aired" && !episode.obtained,
     );
     return {
       title: state.title.title,
+      libraryId: state.season.id,
+      acquiredAt: await trackedAcquiredAt(repository, state),
+      acquisitionStatus: (await repository.getLatestAcquisitionRun(state))?.status ?? null,
+      ...(state.season.metadataOrigin ? { metadataAniListId: state.season.metadataOrigin.anilistId } : {}),
       tmdbId: state.title.tmdbId,
       posterPath: state.title.posterPath ?? null,
       ...(state.title.anilistId === undefined ? {} : { source: "anilist", anilistId: state.title.anilistId }),
@@ -35,7 +41,7 @@ export async function GET(request: NextRequest) {
       missingAired: airedMissing.map((episode) => episode.episodeCode),
       connectedStorageId: state.connectedStorageId ?? null,
     };
-  });
+  }));
 
   return NextResponse.json({ count: items.length, items });
 }

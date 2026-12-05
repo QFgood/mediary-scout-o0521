@@ -1,3 +1,7 @@
+import {
+  saveRecordsFromSnapshot, mediaIdentities,
+  type MediaSaveHistory, type SavedMediaRecord, type MediaCleanupCommit,
+} from "./media-retention.js";
 import { createRequire } from "node:module";
 import type Database from "better-sqlite3";
 import {
@@ -107,7 +111,18 @@ import type {
  * matches Postgres so later tasks behave identically.
  */
 export const SQLITE_SCHEMA = `
-  CREATE TABLE IF NOT EXISTS media_titles (
+
+CREATE TABLE IF NOT EXISTS media_save_history (
+  account_id TEXT NOT NULL, source TEXT NOT NULL, external_id TEXT NOT NULL,
+  last_saved_at TEXT NOT NULL, cleaned_at TEXT, title TEXT NOT NULL, media_type TEXT NOT NULL,
+  PRIMARY KEY (account_id, source, external_id)
+);
+CREATE TABLE IF NOT EXISTS media_saved_files (
+  account_id TEXT NOT NULL, storage_id TEXT NOT NULL, title_key TEXT NOT NULL,
+  file_id TEXT NOT NULL, directory_id TEXT NOT NULL, season_number INTEGER NOT NULL, acquired_at TEXT NOT NULL,
+  PRIMARY KEY (account_id, storage_id, title_key, file_id)
+);
+CREATE TABLE IF NOT EXISTS media_titles (
     id text PRIMARY KEY,
     payload text NOT NULL
   );
@@ -321,6 +336,17 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     this.db.close();
   }
 
+
+  async listSavedMediaFiles(accountId: string, storageId: string, titleKey: string): Promise<SavedMediaRecord[]> {
+    return this.db.prepare(`SELECT file_id AS "fileId", directory_id AS "directoryId", season_number AS "seasonNumber", acquired_at AS "acquiredAt"
+      FROM media_saved_files WHERE account_id = ? AND storage_id = ? AND title_key = ?`).all(accountId, storageId, titleKey) as SavedMediaRecord[];
+  }
+
+  async listMediaSaveHistory(accountId: string): Promise<MediaSaveHistory[]> {
+    return this.db.prepare(`SELECT source, external_id AS "externalId", last_saved_at AS "lastSavedAt", cleaned_at AS "cleanedAt", title, media_type AS "mediaType"
+      FROM media_save_history WHERE account_id = ?`).all(accountId) as MediaSaveHistory[];
+  }
+
   async saveWorkflowRunSnapshot(
     input: PersistWorkflowRunSnapshotInput & { keepCurrentEpisodes?: boolean; requireTrackedSeason?: boolean },
   ): Promise<void> {
@@ -342,6 +368,27 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         if (tracked === undefined) return;
       }
       this.replaceWorkflowRunSnapshot(snapshot, { runOnly: keepCurrentEpisodes === true });
+      if (snapshot.transferAttempts.some((attempt) => attempt.savedQuarkFiles?.length)) {
+        const storageId = snapshot.connectedStorageId ?? (this.db.prepare("SELECT connected_storage_id FROM workflow_runs WHERE id = ?").get(snapshot.workflowRun.id) as { connected_storage_id: string } | undefined)?.connected_storage_id;
+        const records = saveRecordsFromSnapshot(snapshot, storageId);
+        if (records) {
+          const { accountId, files, history } = records;
+          for (const file of files) {
+            this.db.prepare(`INSERT INTO media_saved_files (account_id, storage_id, title_key, file_id, directory_id, season_number, acquired_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (account_id, storage_id, title_key, file_id) DO UPDATE SET
+               directory_id = excluded.directory_id, season_number = excluded.season_number, acquired_at = excluded.acquired_at
+             WHERE excluded.acquired_at >= media_saved_files.acquired_at`).run(accountId, storageId, snapshot.title.id, file.fileId, file.directoryId, file.seasonNumber, file.acquiredAt);
+          }
+          for (const entry of history) {
+            this.db.prepare(`INSERT INTO media_save_history (account_id, source, external_id, last_saved_at, title, media_type)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT (account_id, source, external_id) DO UPDATE SET
+               last_saved_at = excluded.last_saved_at, title = excluded.title, media_type = excluded.media_type, cleaned_at = NULL
+             WHERE excluded.last_saved_at > media_save_history.last_saved_at`).run(accountId, entry.source, entry.externalId, entry.lastSavedAt, entry.title, entry.mediaType);
+          }
+        }
+      }
     })();
   }
 
@@ -761,8 +808,20 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
 
   async pruneFinishedWorkflowRuns(olderThan: string): Promise<number> {
     return this.db.transaction((): number => {
+      // SQLite's tracking reads use the latest run as a season anchor. Keep
+      // that anchor for works with saved files even when run-history GC is
+      // earlier than the chosen media retention date.
+      const seasonKeys = new Set((this.db.prepare(
+        "SELECT s.id, s.connected_storage_id FROM tracked_seasons s WHERE EXISTS (" +
+        "SELECT 1 FROM media_saved_files f WHERE f.account_id = s.account_id " +
+        "AND f.storage_id = s.connected_storage_id AND f.title_key = s.media_title_id)",
+      ).all() as Array<{ id: string; connected_storage_id: string }>)
+        .map((row) => seasonScopeKey(row.id, row.connected_storage_id)));
+      const retained = new Set(this.latestRunPerSeason(this.scopedRunRows())
+        .filter((row) => seasonKeys.has(seasonScopeKey(row.trackedSeasonId, row.connectedStorageId)))
+        .map((row) => row.id));
       const prunable = this.allWorkflowRuns().filter((run) =>
-        isPrunableFinishedRun(run, olderThan),
+        !retained.has(run.id) && isPrunableFinishedRun(run, olderThan),
       );
       for (const run of prunable) {
         this.db.prepare("DELETE FROM notifications WHERE workflow_run_id = ?").run(run.id);
@@ -1022,6 +1081,7 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     mediaKind: "movie" | "tv",
     seasonNumber?: number,
     anilistId?: number,
+    cleanup?: MediaCleanupCommit,
   ): Promise<{ status: "untracked" | "not_found" | "in_flight"; removedSeasons: number }> {
     // Enumerate this drive's target seasons for the title (reuse scoped read).
     // Match mediaKind too: TMDB movie/tv id namespaces collide (movie 278 ≠ tv 278),
@@ -1045,11 +1105,20 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
 
     return this.db.transaction(
       (): { status: "untracked" | "not_found" | "in_flight"; removedSeasons: number } => {
+        if (cleanup) {
+          const active = this.selectWorkflowRunsForTitle(titleKey, accountId, storageValue)
+            .filter((run) => isActiveWorkflowStatus(run.status));
+          if (active.length !== 1 || active[0]?.id !== cleanup.runId ||
+              active[0]?.kind !== "media_cleanup" || active[0]?.status !== "running") {
+            return { status: "in_flight", removedSeasons: 0 };
+          }
+        }
         // In-flight guard: a running run on any target season → refuse, delete nothing.
         // A staging_recovery is hidden and cannot be cancelled, so it does not count.
         const hasRunning = targetSeasonIds.some((seasonId) =>
           this.selectWorkflowRuns(seasonId, storageValue).some(
-            (run) => run.status === "running" && run.kind !== "staging_recovery",
+            (run) => run.status === "running" && run.kind !== "staging_recovery" &&
+              !(run.kind === "media_cleanup" && run.id === cleanup?.runId),
           ),
         );
         // …and a queued or running replace_request of the work, whichever season it is
@@ -1113,6 +1182,12 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
             .run(accountId, drive, titleKey, seasonPrefix);
         }
 
+        if (cleanup) {
+          this.db.prepare(`DELETE FROM media_saved_files WHERE account_id = ? AND storage_id = ? AND title_key = ?`).run(accountId, storageValue, titleKey);
+          for (const identity of mediaIdentities(states)) {
+            this.db.prepare(`UPDATE media_save_history SET cleaned_at = ? WHERE account_id = ? AND source = ? AND external_id = ? AND last_saved_at <= ?`).run(cleanup.cleanedAt, accountId, identity.source, identity.externalId, cleanup.lastSavedAt);
+          }
+        }
         return { status: "untracked" as const, removedSeasons: targetSeasonIds.length };
       },
     )();
@@ -1145,10 +1220,21 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       ) {
         return { status: "not_retriable" as const };
       }
+      const season = (this.db.prepare("SELECT payload FROM tracked_seasons WHERE id = ? AND connected_storage_id = ?")
+        .get(run.trackedSeasonId, ownerStorage ?? UNSCOPED_STORAGE) as { payload: string } | undefined)?.payload;
+      if (!season || this.selectWorkflowRunsForTitle((JSON.parse(season) as TrackedSeason).mediaTitleId,
+        owner, ownerStorage ?? UNSCOPED_STORAGE).some((item) =>
+        item.kind === "media_cleanup" && isActiveWorkflowStatus(item.status))) return { status: "not_retriable" };
       // upsertWorkflowRun preserves account_id / connected_storage_id on conflict.
       this.upsertWorkflowRun(retriedWorkflowRun(run, new Date().toISOString()));
       return { status: "retried" as const };
     })();
+  }
+
+  async getLatestAcquisitionRun(state: TrackedSeasonState): Promise<WorkflowRun | undefined> {
+    const runs = this.selectWorkflowRuns(state.season.id, state.connectedStorageId ?? UNSCOPED_STORAGE);
+    return runs.filter((run) => ["type1_package_init", "type2_init", "type3_monitor", "movie_init", "replace_request"].includes(run.kind))
+      .sort((left, right) => right.startedAt.localeCompare(left.startedAt))[0];
   }
 
   async getTrackedSeasonState(

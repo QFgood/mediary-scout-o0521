@@ -19,6 +19,7 @@ const TITLE_BLOCK_KINDS: Record<WorkflowKind, true> = {
   movie_init: true,
   replace_request: true,
   staging_recovery: true,
+  media_cleanup: true,
 };
 
 /** A failed run is requeued on the same id within 15 minutes. Don't touch its staging until that window is long gone. */

@@ -1,3 +1,7 @@
+import {
+  saveRecordsFromSnapshot, mediaIdentities,
+  type MediaSaveHistory, type SavedMediaRecord, type MediaCleanupCommit,
+} from "./media-retention.js";
 import pg from "pg";
 import type { Pool, PoolClient } from "pg";
 import {
@@ -93,7 +97,18 @@ type Queryable = Pool | PoolClient;
 // jsonb `payload` holding the domain object. node-postgres returns jsonb columns
 // already parsed, and `$n::jsonb` casts a JSON.stringify'd text param on insert.
 const SCHEMA = `
-  CREATE TABLE IF NOT EXISTS media_titles (
+
+CREATE TABLE IF NOT EXISTS media_save_history (
+  account_id TEXT NOT NULL, source TEXT NOT NULL, external_id TEXT NOT NULL,
+  last_saved_at TEXT NOT NULL, cleaned_at TEXT, title TEXT NOT NULL, media_type TEXT NOT NULL,
+  PRIMARY KEY (account_id, source, external_id)
+);
+CREATE TABLE IF NOT EXISTS media_saved_files (
+  account_id TEXT NOT NULL, storage_id TEXT NOT NULL, title_key TEXT NOT NULL,
+  file_id TEXT NOT NULL, directory_id TEXT NOT NULL, season_number INTEGER NOT NULL, acquired_at TEXT NOT NULL,
+  PRIMARY KEY (account_id, storage_id, title_key, file_id)
+);
+CREATE TABLE IF NOT EXISTS media_titles (
     id text PRIMARY KEY,
     payload jsonb NOT NULL
   );
@@ -462,6 +477,19 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     return this.schemaReady;
   }
 
+
+  async listSavedMediaFiles(accountId: string, storageId: string, titleKey: string): Promise<SavedMediaRecord[]> {
+    await this.ensureSchema();
+    return (await this.pool.query<SavedMediaRecord>(`SELECT file_id AS "fileId", directory_id AS "directoryId", season_number AS "seasonNumber", acquired_at AS "acquiredAt"
+      FROM media_saved_files WHERE account_id = $1 AND storage_id = $2 AND title_key = $3`, [accountId, storageId, titleKey])).rows;
+  }
+
+  async listMediaSaveHistory(accountId: string): Promise<MediaSaveHistory[]> {
+    await this.ensureSchema();
+    return (await this.pool.query<MediaSaveHistory>(`SELECT source, external_id AS "externalId", last_saved_at AS "lastSavedAt", cleaned_at AS "cleanedAt", title, media_type AS "mediaType"
+      FROM media_save_history WHERE account_id = $1`, [accountId])).rows;
+  }
+
   async saveWorkflowRunSnapshot(
     input: PersistWorkflowRunSnapshotInput & { keepCurrentEpisodes?: boolean; requireTrackedSeason?: boolean },
   ): Promise<void> {
@@ -486,6 +514,27 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         if ((tracked.rowCount ?? 0) === 0) return;
       }
       await this.replaceWorkflowRunSnapshot(client, snapshot, { runOnly: keepCurrentEpisodes === true });
+      if (snapshot.transferAttempts.some((attempt) => attempt.savedQuarkFiles?.length)) {
+        const storageId = snapshot.connectedStorageId ?? (await client.query<{ connected_storage_id: string }>("SELECT connected_storage_id FROM workflow_runs WHERE id = $1", [snapshot.workflowRun.id])).rows[0]?.connected_storage_id;
+        const records = saveRecordsFromSnapshot(snapshot, storageId);
+        if (records) {
+          const { accountId, files, history } = records;
+          for (const file of files) {
+            await client.query(`INSERT INTO media_saved_files (account_id, storage_id, title_key, file_id, directory_id, season_number, acquired_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (account_id, storage_id, title_key, file_id) DO UPDATE SET
+               directory_id = excluded.directory_id, season_number = excluded.season_number, acquired_at = excluded.acquired_at
+             WHERE excluded.acquired_at >= media_saved_files.acquired_at`, [accountId, storageId, snapshot.title.id, file.fileId, file.directoryId, file.seasonNumber, file.acquiredAt]);
+          }
+          for (const entry of history) {
+            await client.query(`INSERT INTO media_save_history (account_id, source, external_id, last_saved_at, title, media_type)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (account_id, source, external_id) DO UPDATE SET
+               last_saved_at = excluded.last_saved_at, title = excluded.title, media_type = excluded.media_type, cleaned_at = NULL
+             WHERE excluded.last_saved_at > media_save_history.last_saved_at`, [accountId, entry.source, entry.externalId, entry.lastSavedAt, entry.title, entry.mediaType]);
+          }
+        }
+      }
     });
   }
 
@@ -924,6 +973,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
     mediaKind: "movie" | "tv",
     seasonNumber?: number,
     anilistId?: number,
+    cleanup?: MediaCleanupCommit,
   ): Promise<{ status: "untracked" | "not_found" | "in_flight"; removedSeasons: number }> {
     // Enumerate this drive's target seasons for the title (reuse scoped read).
     // Match mediaKind too: TMDB movie/tv id namespaces collide (movie 278 ≠ tv 278),
@@ -953,12 +1003,21 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       // this untrack has either committed (and is seen below → in_flight) or waits, then
       // finds the season gone (not_tracked) instead of tracking it again.
       await lockWorkflowTitle(client, workScope.accountId, scope.connectedStorageId, workScope.titleKey);
+      if (cleanup) {
+        const active = (await this.selectWorkflowRunsForTitle(client, workScope.titleKey, workScope.accountId, storageValue))
+          .filter((run) => isActiveWorkflowStatus(run.status));
+        if (active.length !== 1 || active[0]?.id !== cleanup.runId ||
+            active[0]?.kind !== "media_cleanup" || active[0]?.status !== "running") {
+          return { status: "in_flight" as const, removedSeasons: 0 };
+        }
+      }
       // In-flight guard: a running run on any target season → refuse, delete nothing.
       // A staging_recovery is hidden and cannot be cancelled, so it does not count.
       const running = await client.query(
         "SELECT 1 FROM workflow_runs WHERE tracked_season_id = ANY($1) AND connected_storage_id = $2 " +
-          "AND payload->>'status' = 'running' AND payload->>'kind' IS DISTINCT FROM 'staging_recovery' LIMIT 1",
-        [targetSeasonIds, storageValue],
+          "AND payload->>'status' = 'running' AND payload->>'kind' IS DISTINCT FROM 'staging_recovery' " +
+          "AND (id <> $3 OR payload->>'kind' IS DISTINCT FROM 'media_cleanup') LIMIT 1",
+        [targetSeasonIds, storageValue, cleanup?.runId ?? ""],
       );
       // …and a queued or running replace_request of the work, whichever season it is
       // recorded on: it covers every season tracked when it starts and writes a record for
@@ -1032,6 +1091,12 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         );
       }
 
+      if (cleanup) {
+        await client.query(`DELETE FROM media_saved_files WHERE account_id = $1 AND storage_id = $2 AND title_key = $3`, [workScope.accountId, storageValue, workScope.titleKey]);
+        for (const identity of mediaIdentities(states)) {
+          await client.query(`UPDATE media_save_history SET cleaned_at = $1 WHERE account_id = $2 AND source = $3 AND external_id = $4 AND last_saved_at <= $5`, [cleanup.cleanedAt, workScope.accountId, identity.source, identity.externalId, cleanup.lastSavedAt]);
+        }
+      }
       return { status: "untracked" as const, removedSeasons: targetSeasonIds.length };
     });
   }
@@ -1063,10 +1128,29 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       ) {
         return { status: "not_retriable" as const };
       }
+      const season = (await client.query<{ payload: TrackedSeason }>(
+        "SELECT payload FROM tracked_seasons WHERE id = $1 AND connected_storage_id = $2",
+        [run.trackedSeasonId, ownerStorage ?? UNSCOPED_STORAGE],
+      )).rows[0]?.payload;
+      if (!season) return { status: "not_retriable" };
+      await lockWorkflowTitle(client, owner, storageFromColumn(ownerStorage), season.mediaTitleId);
+      const stillFailed = (await client.query<{ id: string }>(
+        "SELECT id FROM workflow_runs WHERE id = $1 AND payload->>'status' = 'failed' FOR UPDATE", [workflowRunId],
+      )).rowCount;
+      if (!stillFailed || (await this.selectWorkflowRunsForTitle(client, season.mediaTitleId, owner,
+        ownerStorage ?? UNSCOPED_STORAGE)).some((item) =>
+        item.kind === "media_cleanup" && isActiveWorkflowStatus(item.status))) return { status: "not_retriable" };
       // account_id / connected_storage_id are preserved on conflict by upsert.
       await this.upsertWorkflowRun(client, retriedWorkflowRun(run, new Date().toISOString()));
       return { status: "retried" as const };
     });
+  }
+
+  async getLatestAcquisitionRun(state: TrackedSeasonState): Promise<WorkflowRun | undefined> {
+    await this.ensureSchema();
+    const runs = await this.selectWorkflowRuns(this.pool, state.season.id, state.connectedStorageId ?? UNSCOPED_STORAGE);
+    return runs.filter((run) => ["type1_package_init", "type2_init", "type3_monitor", "movie_init", "replace_request"].includes(run.kind))
+      .sort((left, right) => right.startedAt.localeCompare(left.startedAt))[0];
   }
 
   async getTrackedSeasonState(

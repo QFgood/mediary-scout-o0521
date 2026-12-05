@@ -28,11 +28,12 @@ export type WorkflowKind =
   | "type3_monitor"
   | "movie_init"
   | "replace_request"
-  | "staging_recovery";
+  | "staging_recovery"
+  | "media_cleanup";
 
 /** Runs of this kind stay off every user-facing list (activity, library, show page). */
 export function isUserVisibleWorkflowKind(kind: WorkflowKind): boolean {
-  return kind !== "staging_recovery";
+  return kind !== "staging_recovery" && kind !== "media_cleanup";
 }
 
 /** Notice kinds a user must never see. Applied inside the notification queries,
@@ -276,6 +277,13 @@ export interface AcquisitionFailureEvidence {
   episodesStillMissing: string[];
 }
 
+export interface SavedMediaFile {
+  fileId: string;
+  directoryId: string;
+  acquiredAt: string;
+  seasonNumber?: number;
+}
+
 export interface TransferAttempt {
   id: string;
   workflowRunId: string;
@@ -295,6 +303,8 @@ export interface TransferAttempt {
    *  the requested one (123 lands a taken name as `name(1).ext`). Absent = the
    *  requested name. */
   materializedNames?: string[];
+  quarkSaveReceipt?: { fileIds: readonly string[]; acquiredAt: string };
+  savedQuarkFiles?: SavedMediaFile[];
 }
 
 export interface VerifiedFile {

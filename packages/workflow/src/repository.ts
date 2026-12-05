@@ -1,4 +1,8 @@
 import {
+  saveRecordsFromSnapshot, mediaIdentities,
+  type MediaSaveHistory, type SavedMediaRecord, type MediaCleanupCommit,
+} from "./media-retention.js";
+import {
   DEFAULT_ACCOUNT_ID,
   isStagingJanitorId,
   isUserVisibleNotificationKind,
@@ -123,18 +127,15 @@ export function seasonScopeKey(seasonId: string, connectedStorageId: string | nu
   return `${seasonId}\u0000${connectedStorageId ?? UNSCOPED_STORAGE}`;
 }
 
-/** Which active runs of the same title refuse a reservation, or null when the
- *  reservation is not title-exclusive at all (see ReserveWorkflowRunInput).
- *  `blockIfTitleHasActiveRun` ignores `staging_recovery`: a leftover-staging run
- *  must not pin the title against a user action. Callers that must also wait
- *  for one (the janitor) pass it in `blockIfTitleHasActiveKinds`. */
+/** Which active runs of the same title refuse a reservation. Every reservation
+ *  waits for media cleanup. The broader title lock ignores staging recovery
+ *  unless a caller explicitly includes it in blockIfTitleHasActiveKinds. */
 export function titleBlockFilter(
   input: Pick<ReserveWorkflowRunInput, "blockIfTitleHasActiveRun" | "blockIfTitleHasActiveKinds">,
 ): ((run: Pick<WorkflowRun, "kind">) => boolean) | null {
   if (input.blockIfTitleHasActiveRun === true) return (run) => run.kind !== "staging_recovery";
   const kinds = input.blockIfTitleHasActiveKinds;
-  if (kinds && kinds.length > 0) return (run) => kinds.includes(run.kind);
-  return null;
+  return (run) => run.kind === "media_cleanup" || (kinds?.includes(run.kind) ?? false);
 }
 
 /** Whether a reservation or a save refuses a (season, drive) that is no longer
@@ -357,6 +358,7 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
     mediaKind: "movie" | "tv",
     seasonNumber?: number,
     anilistId?: number,
+    cleanup?: MediaCleanupCommit,
   ): Promise<{ status: "untracked" | "not_found" | "in_flight"; removedSeasons: number }>;
   /** Manual retry of a terminally `failed` run: reset it to immediately-claimable
    *  queued (counters cleared) so the worker re-runs it. Refuses (not_retriable)
@@ -365,8 +367,11 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
     workflowRunId: string,
     scope?: ScopeArg,
   ): Promise<{ status: "retried" | "not_retriable" }>;
+  getLatestAcquisitionRun(state: TrackedSeasonState): Promise<WorkflowRun | undefined>;
   getTrackedSeasonState(trackedSeasonId: string, scope?: ScopeArg): Promise<TrackedSeasonState | null>;
   listTrackedSeasonStates(scope?: ScopeArg): Promise<TrackedSeasonState[]>;
+  listMediaSaveHistory(accountId: string): Promise<MediaSaveHistory[]>;
+  listSavedMediaFiles(accountId: string, storageId: string, titleKey: string): Promise<SavedMediaRecord[]>;
   /** EVERY account's tracked seasons (cross-account), each carrying its own
    *  accountId — drives the daily sweep, which patrols all users' shows and runs
    *  each under its owner's credentials. */
@@ -1056,6 +1061,17 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     return out;
   }
 
+  private readonly savedMedia = new Map<string, Map<string, SavedMediaRecord>>();
+  private readonly mediaHistory = new Map<string, Map<string, MediaSaveHistory>>();
+
+  async listSavedMediaFiles(accountId: string, storageId: string, titleKey: string): Promise<SavedMediaRecord[]> {
+    return cloneWorkflowValue([...this.savedMedia.get(JSON.stringify([accountId, storageId, titleKey]))?.values() ?? []]);
+  }
+
+  async listMediaSaveHistory(accountId: string): Promise<MediaSaveHistory[]> {
+    return cloneWorkflowValue([...this.mediaHistory.get(accountId)?.values() ?? []]);
+  }
+
   async saveWorkflowRunSnapshot(
     input: PersistWorkflowRunSnapshotInput & { keepCurrentEpisodes?: boolean; requireTrackedSeason?: boolean },
   ): Promise<void> {
@@ -1080,6 +1096,21 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       !this.isSeasonTracked(cloned.season.id, cloned.connectedStorageId)
     ) {
       return;
+    }
+    const retention = saveRecordsFromSnapshot(cloned, cloned.connectedStorageId);
+    if (retention) {
+      const key = JSON.stringify([retention.accountId, cloned.connectedStorageId, cloned.title.id]);
+      const files = this.savedMedia.get(key) ?? new Map<string, SavedMediaRecord>();
+      for (const file of retention.files) {
+        if ((files.get(file.fileId)?.acquiredAt ?? "") <= file.acquiredAt) files.set(file.fileId, file);
+      }
+      this.savedMedia.set(key, files);
+      const history = this.mediaHistory.get(retention.accountId) ?? new Map<string, MediaSaveHistory>();
+      for (const entry of retention.history) {
+        const identity = JSON.stringify([entry.source, entry.externalId]);
+        if ((history.get(identity)?.lastSavedAt ?? "") < entry.lastSavedAt) history.set(identity, entry);
+      }
+      this.mediaHistory.set(retention.accountId, history);
     }
     const bucketKey = seasonScopeKey(cloned.season.id, cloned.connectedStorageId);
     if (keepCurrentEpisodes === true) {
@@ -1244,8 +1275,17 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
 
   async pruneFinishedWorkflowRuns(olderThan: string): Promise<number> {
     let pruned = 0;
+    const anchors = new Map<string, PersistWorkflowRunSnapshotInput>();
+    for (const snapshot of this.workflowRuns.values()) {
+      if (!isVisibleTrackedSnapshot(snapshot) || !this.savedMedia.has(JSON.stringify([
+        snapshot.accountId ?? DEFAULT_ACCOUNT_ID, snapshot.connectedStorageId, snapshot.title.id,
+      ]))) continue;
+      const key = seasonScopeKey(snapshot.season.id, snapshot.connectedStorageId);
+      if ((anchors.get(key)?.workflowRun.startedAt ?? "") < snapshot.workflowRun.startedAt) anchors.set(key, snapshot);
+    }
+    const retained = new Set([...anchors.values()].map((snapshot) => snapshot.workflowRun.id));
     for (const [id, snapshot] of this.workflowRuns) {
-      if (!isPrunableFinishedRun(snapshot.workflowRun, olderThan)) continue;
+      if (retained.has(id) || !isPrunableFinishedRun(snapshot.workflowRun, olderThan)) continue;
       this.workflowRuns.delete(id);
       this.agentSteps.delete(id);
       pruned += 1;
@@ -1417,6 +1457,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     mediaKind: "movie" | "tv",
     seasonNumber?: number,
     anilistId?: number,
+    cleanup?: MediaCleanupCommit,
   ): Promise<{ status: "untracked" | "not_found" | "in_flight"; removedSeasons: number }> {
     // Enumerate this drive's target seasons for the title (latest-by-season dedup).
     // Match mediaKind too: TMDB movie/tv id namespaces collide (movie 278 ≠ tv 278),
@@ -1436,6 +1477,14 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     const storageValue = scope.connectedStorageId ?? UNSCOPED_STORAGE;
     const work = { accountId: scope.accountId ?? DEFAULT_ACCOUNT_ID, drive: userMessageDrive(scope.connectedStorageId), titleKey: states[0]!.title.id };
 
+    if (cleanup) {
+      const active = [...this.workflowRuns.values()].filter((run) =>
+        sameWork(workOfRun(run), work) && isActiveWorkflowStatus(run.workflowRun.status));
+      const run = active[0]?.workflowRun;
+      if (active.length !== 1 || run?.id !== cleanup.runId || run.kind !== "media_cleanup" || run.status !== "running") {
+        return { status: "in_flight", removedSeasons: 0 };
+      }
+    }
     // In-flight guard: a running run on any target season → refuse, delete nothing.
     // A staging_recovery is hidden and cannot be cancelled from the activity page,
     // so it must not block the untrack. Its later writes no-op if the season is gone.
@@ -1444,7 +1493,8 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
         targetSeasonIds.has(snapshot.season.id) &&
         scopeMatches(scope, snapshot.accountId, snapshot.connectedStorageId) &&
         snapshot.workflowRun.status === "running" &&
-        snapshot.workflowRun.kind !== "staging_recovery",
+        snapshot.workflowRun.kind !== "staging_recovery" &&
+        !(snapshot.workflowRun.kind === "media_cleanup" && snapshot.workflowRun.id === cleanup?.runId),
     );
     // …and a queued or running replace_request of the work, whichever season it is recorded
     // on: it covers every season tracked when it starts and writes a record for each when it
@@ -1504,6 +1554,14 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       }
     }
 
+    if (cleanup) {
+      this.savedMedia.delete(JSON.stringify([work.accountId, scope.connectedStorageId, work.titleKey]));
+      const history = this.mediaHistory.get(work.accountId);
+      for (const identity of mediaIdentities(states)) {
+        const entry = history?.get(JSON.stringify([identity.source, identity.externalId]));
+        if (entry && entry.lastSavedAt <= cleanup.lastSavedAt) entry.cleanedAt = cleanup.cleanedAt;
+      }
+    }
     return { status: "untracked", removedSeasons: targetSeasonIds.size };
   }
 
@@ -1525,11 +1583,22 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     ) {
       return { status: "not_retriable" };
     }
+    if ([...this.workflowRuns.values()].some((run) =>
+      run.workflowRun.kind === "media_cleanup" && isActiveWorkflowStatus(run.workflowRun.status) &&
+      sameWork(workOfRun(run), workOfRun(stored)))) return { status: "not_retriable" };
     this.workflowRuns.set(workflowRunId, {
       ...stored,
       workflowRun: retriedWorkflowRun(stored.workflowRun, new Date().toISOString()),
     });
     return { status: "retried" };
+  }
+
+  async getLatestAcquisitionRun(state: TrackedSeasonState): Promise<WorkflowRun | undefined> {
+    const runs = [...this.workflowRuns.values()].filter((snapshot) =>
+      snapshot.season.id === state.season.id && snapshot.accountId === state.accountId &&
+      (snapshot.connectedStorageId ?? null) === state.connectedStorageId).map((snapshot) => snapshot.workflowRun);
+    return runs.filter((run) => ["type1_package_init", "type2_init", "type3_monitor", "movie_init", "replace_request"].includes(run.kind))
+      .sort((left, right) => right.startedAt.localeCompare(left.startedAt))[0];
   }
 
   async getTrackedSeasonState(
@@ -1947,6 +2016,7 @@ const KIND_HAS_QUEUE_CLAIMER: Record<WorkflowKind, boolean> = {
   type3_monitor: false,
   replace_request: true,
   staging_recovery: true,
+  media_cleanup: false,
 };
 
 /** Whether cancelling a queued run of this kind tears down its season's tracking.
@@ -1960,6 +2030,7 @@ const KIND_OWNS_TRACKING: Record<WorkflowKind, boolean> = {
   type3_monitor: false,
   replace_request: false,
   staging_recovery: false,
+  media_cleanup: false,
 };
 
 export function tearsDownTrackingOnCancel(kind: WorkflowKind): boolean {

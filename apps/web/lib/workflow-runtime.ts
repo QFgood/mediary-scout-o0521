@@ -58,6 +58,8 @@ import {
   runScheduledType3Monitoring,
   sweepOrphanStagingDirs,
   sendPushNotifications,
+  cleanupSavedQuarkMedia,
+  readAutoCleanupSettings,
   createPostgresWorkflowRepositorySync,
   createSqliteWorkflowRepository,
   migrateLegacyCookieToDefaultAccount,
@@ -1981,6 +1983,52 @@ export async function runScheduledType3(options?: { force?: boolean }): Promise<
   // In flight for the updater's busy check: reservations and staging cleanup must not
   // be cut by a swap. The manual 立即巡检 and cron routes come through here too.
   return whileInFlight(() => runScheduledType3Now(options));
+}
+
+export async function runAutoMediaCleanupIfDue(): Promise<void> {
+  if (isDemoMode() || process.env.MEDIA_TRACK_STORAGE_ADAPTER !== "115" || isUpdateHoldActive(Date.now())) return;
+  await whileInFlight(async () => {
+    const repository = getWorkflowRepository();
+    const { date } = beijingDateTime();
+    const now = new Date();
+    const lastRunKey = "media_auto_cleanup_last_day";
+    for (const { id: accountId } of await repository.listAccounts()) {
+      const settings = getAccountScopedSettings(accountId, repository);
+      const config = await readAutoCleanupSettings(settings);
+      if (!config.enabled || await settings.getOwnSetting(lastRunKey) === date) continue;
+      let count = 0;
+      for (const drive of await repository.listConnectedStorages(accountId)) {
+        if (drive.provider !== "quark" || drive.status !== "active" || !drive.rootCid) continue;
+        try {
+          const creds = await getAccountStorageCredentials(accountId, drive.id, false);
+          if (!creds || creds.provider !== "quark" || creds.status !== "active" || !creds.rootCid || !creds.cookie) {
+            continue;
+          }
+          const scopeCids = [creds.rootCid, creds.moviesCid, creds.tvCid, creds.animeCid]
+            .filter((id): id is string => Boolean(id));
+          const storage = createExecutorForBrand({ provider: "quark", cookie: creds.cookie, scopeCids, env: process.env });
+          count += await cleanupSavedQuarkMedia({
+            repository, storage, scope: { accountId, connectedStorageId: drive.id },
+            protectedDirectories: new Set([...scopeCids, "0"]),
+            now, days: config.autoCleanupDays,
+            onError: (error) => console.error("[media-retention] failed to clean a work", error),
+          });
+        } catch (error) {
+          console.error("[media-retention] failed to scan a Quark drive", error);
+        }
+      }
+      await repository.setAccountSetting(accountId, lastRunKey, date);
+      if (count > 0) {
+        const id = crypto.randomUUID();
+        const title = `已自动清理 ${count} 部满 ${config.autoCleanupDays} 天的作品`;
+        await sendPushNotifications({ repository: settings, notification: {
+          id, workflowRunId: id, kind: "media_auto_cleanup", title,
+          body: "巡影已移除过期的夸克转存文件和媒体库记录。搜索仍可查看上次保存日期。",
+          createdAt: now.toISOString(),
+        } }).catch((error: unknown) => console.error("[media-retention] cleanup push failed", error));
+      }
+    }
+  });
 }
 
 async function runScheduledType3Now(options?: { force?: boolean }): Promise<ScheduledType3Result> {

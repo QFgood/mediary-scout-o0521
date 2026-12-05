@@ -1,10 +1,12 @@
+import { getWorkflowRepository } from "../../../../lib/workflow-runtime";
+import { loadLibrarySearch } from "../../../../lib/agent-api/library-search";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { agentApiGuard } from "../../../../lib/agent-api/guard";
 import { getOwnerAccountId } from "../../../../lib/agent-api/owner";
 import { lookupAniListOriginalNames } from "../../../../lib/anilist/name-lookup";
 import { getAniListSearchView } from "../../../../lib/anilist/search";
 import { getAniListClient } from "../../../../lib/anilist/server-client";
-import { isMovieUnreleased } from "@media-track/workflow";
+import { isMovieUnreleased, tmdbMediaIdentity } from "@media-track/workflow";
 import { getAgentMediaSearchProvider } from "../../../../lib/agent-api/search";
 
 export async function GET(request: NextRequest) {
@@ -24,6 +26,7 @@ export async function GET(request: NextRequest) {
 
   try {
     const accountId = access.accountId ?? await getOwnerAccountId();
+    const lookup = await loadLibrarySearch(getWorkflowRepository(), accountId, request.nextUrl.searchParams.get("storageId") || null);
     if (source === "anilist") {
       const view = await getAniListSearchView(
         query, undefined, await getAniListClient(accountId),
@@ -33,7 +36,8 @@ export async function GET(request: NextRequest) {
       const now = new Date().toISOString();
       return NextResponse.json({
         source,
-        items: view.candidates.map((media) => ({
+        items: await Promise.all(view.candidates.map(async (media) => ({
+          ...await lookup({ source: "anilist", externalId: String(media.anilistId) }),
           anilistId: media.anilistId,
           title: media.title,
           originalTitle: media.originalTitle,
@@ -44,14 +48,15 @@ export async function GET(request: NextRequest) {
           episodeCount: media.episodeCount,
           reserve: media.status === "NOT_YET_RELEASED" ||
             (media.mediaType === "movie" && isMovieUnreleased(media.releaseDate, now, media.status ?? undefined)),
-        })),
+        }))),
       });
     }
     const provider = await getAgentMediaSearchProvider(accountId);
     const matches = await provider.searchMedia({ query });
-    const items = matches
+    const items = await Promise.all(matches
       .filter((match) => type === null || match.mediaType === type)
-      .map((match) => ({
+      .map(async (match) => ({
+        ...await lookup(tmdbMediaIdentity(match.tmdbId, match.mediaType)),
         tmdbId: match.tmdbId,
         title: match.title,
         originalTitle: match.originalTitle,
@@ -60,7 +65,7 @@ export async function GET(request: NextRequest) {
         overview: match.overview,
         posterPath: match.posterPath ?? null,
         seasonNumbers: [...new Set(match.seasons.map((season) => season.seasonNumber))].sort((a, b) => a - b),
-      }));
+      })));
     return NextResponse.json({ items });
   } catch {
     return NextResponse.json({ error: `巡影无法从 ${source === "anilist" ? "AniList" : "TMDB"} 获取搜索结果` }, { status: 502 });

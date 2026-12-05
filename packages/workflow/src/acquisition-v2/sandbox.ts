@@ -1,3 +1,4 @@
+import type { SavedMediaFile } from "../domain.js";
 import {
   MAX_DISTINCT_PLANNING_SEARCHES,
   MOVIE_SEARCH_BUDGET,
@@ -535,6 +536,31 @@ export class TaskSandbox {
       this.materializedBy.set(id, candidateId);
       if (!this.filePlace.has(id)) this.filePlace.set(id, initial);
     }
+  }
+
+  async savedQuarkFiles(acquiredAtById: ReadonlyMap<string, string>): Promise<SavedMediaFile[]> {
+    if (!this.storage || acquiredAtById.size === 0) return [];
+    const files: SavedMediaFile[] = [];
+    const seasonByDirectory = new Map([...this.seasonDirs].map(([season, id]) => [id, season]));
+    for (const targetId of new Set(this.allTargetDirIds())) {
+      const kept = (await this.listTreeOf(targetId)).filter(
+        (file) => acquiredAtById.has(file.id) && !this.protectedFiles.has(file.id),
+      );
+      const parents = kept.some((file) => file.path.includes("/"))
+        ? new Map((await this.storage.listSubdirectories({ directoryId: targetId })).map((directory) => [directory.path, directory.id]))
+        : new Map<string, string>();
+      for (const file of kept) {
+        const separator = file.path.lastIndexOf("/");
+        const directoryId = separator < 0 ? targetId : parents.get(file.path.slice(0, separator));
+        if (directoryId && file.id !== directoryId) {
+          const season = seasonByDirectory.get(targetId);
+          files.push({ fileId: file.id, directoryId, acquiredAt: acquiredAtById.get(file.id)!,
+            ...(season === undefined ? {} : { seasonNumber: season }),
+          });
+        }
+      }
+    }
+    return files;
   }
 
   private markKept(fileIds: readonly string[]): void {
