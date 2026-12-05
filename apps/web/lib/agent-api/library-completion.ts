@@ -1,5 +1,5 @@
 import {
-  backfillMediaCompletion, groupTrackedWorks, mediaCleanupSchedule, readAutoCleanupSettings,
+  estimateMediaCompletion, groupTrackedWorks, latestMediaDate, mediaCleanupSchedule, readAutoCleanupSettings, readSavedMediaFiles,
   seasonReleaseStatus, trackedWorkKey, workReleaseStatus,
   type TrackedSeasonState, type WorkflowRepository,
 } from "@media-track/workflow";
@@ -7,20 +7,25 @@ import { getAccountScopedSettings } from "../workflow-runtime";
 
 export function createWorkLookup(repository: WorkflowRepository, states: TrackedSeasonState[], now = new Date()) {
   const groups = groupTrackedWorks(states);
-  const pending = new Map<string, Promise<{ completedAt: string | null; releaseStatus: ReturnType<typeof workReleaseStatus> }>>();
+  const pending = new Map<string, ReturnType<typeof loadWork>>();
+  async function loadWork(state: TrackedSeasonState, id: string) {
+    const group = groups.get(id) ?? [];
+    const { accountId, connectedStorageId, title } = state;
+    const files = readSavedMediaFiles(connectedStorageId ? await repository.listSavedMediaFiles(accountId, connectedStorageId, title.id) : []);
+    return {
+      completedAt: estimateMediaCompletion(group, files, now),
+      releaseStatus: workReleaseStatus(group, now),
+      acquiredAt: (season: TrackedSeasonState) => latestMediaDate([
+        season.season.acquiredAt,
+        ...files.filter((file) => file.seasonNumber === season.season.seasonNumber).map((file) => file.acquiredAt),
+      ]),
+    };
+  }
   return (state: TrackedSeasonState) => {
     const id = trackedWorkKey(state);
     let work = pending.get(id);
     if (!work) {
-      const group = groups.get(id) ?? [];
-      const { accountId, connectedStorageId, title } = state;
-      work = (async () => {
-        const files = connectedStorageId ? await repository.listSavedMediaFiles(accountId, connectedStorageId, title.id) : [];
-        return {
-          completedAt: await backfillMediaCompletion(repository, group, files, now),
-          releaseStatus: workReleaseStatus(group, now),
-        };
-      })();
+      work = loadWork(state, id);
       pending.set(id, work);
     }
     return work;

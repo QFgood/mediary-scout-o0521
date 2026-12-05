@@ -1,5 +1,4 @@
 import {
-  backfillLibraryCompletions,
   createTmdbMetadataProvider,
   workReleaseStatus,
   getTrackedSeasonStatusView,
@@ -463,7 +462,6 @@ export async function getLibraryWall(storageId?: string): Promise<LibraryWallEnt
   await ensureDemoSeeded(repository);
   const now = new Date();
   const states = await repository.listTrackedSeasonStates(scope);
-  await backfillLibraryCompletions(repository, states);
   const byTitle = new Map<string, typeof states>();
   for (const state of states) {
     const key = mediaKey(state.title);

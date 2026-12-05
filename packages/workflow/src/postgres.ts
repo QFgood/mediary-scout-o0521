@@ -1,3 +1,4 @@
+import { legacyObject, readEpisodePayloads, readMediaTitle, readTrackedSeason } from "./legacy-media.js";
 import {
   saveRecordsFromSnapshot, mediaIdentities, recordEpisodeAcquisitions,
   type MediaSaveHistory, type SavedMediaRecord, type MediaCleanupCommit,
@@ -6,7 +7,6 @@ import pg from "pg";
 import type { Pool, PoolClient } from "pg";
 import {
   DEFAULT_ACCOUNT_ID,
-  episodeNumberFromCode,
   HIDDEN_NOTIFICATION_KINDS,
   isStagingJanitorId,
   isUserVisibleWorkflowKind,
@@ -93,6 +93,14 @@ import {
 
 type Queryable = Pool | PoolClient;
 
+type LibrarySeasonRow = {
+  id: string;
+  media_title_id: string;
+  payload: unknown;
+  account_id: string | null;
+  connected_storage_id: string | null;
+};
+
 // Same coherent model as the SQLite repo: each table is id (+ scope cols) plus a
 // jsonb `payload` holding the domain object. node-postgres returns jsonb columns
 // already parsed, and `$n::jsonb` casts a JSON.stringify'd text param on insert.
@@ -110,6 +118,13 @@ CREATE TABLE IF NOT EXISTS media_saved_files (
   file_id TEXT NOT NULL, directory_id TEXT NOT NULL, season_number INTEGER NOT NULL, acquired_at TEXT NOT NULL,
   PRIMARY KEY (account_id, storage_id, title_key, file_id)
 );
+ALTER TABLE media_save_history ADD COLUMN IF NOT EXISTS last_saved_at TEXT;
+ALTER TABLE media_save_history ADD COLUMN IF NOT EXISTS cleaned_at TEXT;
+ALTER TABLE media_save_history ADD COLUMN IF NOT EXISTS title TEXT;
+ALTER TABLE media_save_history ADD COLUMN IF NOT EXISTS media_type TEXT;
+ALTER TABLE media_saved_files ADD COLUMN IF NOT EXISTS directory_id TEXT;
+ALTER TABLE media_saved_files ADD COLUMN IF NOT EXISTS season_number INTEGER;
+ALTER TABLE media_saved_files ADD COLUMN IF NOT EXISTS acquired_at TEXT;
 CREATE TABLE IF NOT EXISTS media_titles (
     id text PRIMARY KEY,
     payload jsonb NOT NULL
@@ -526,7 +541,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
              VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT (account_id, storage_id, title_key, file_id) DO UPDATE SET
                directory_id = excluded.directory_id, season_number = excluded.season_number, acquired_at = excluded.acquired_at
-             WHERE excluded.acquired_at >= media_saved_files.acquired_at`, [accountId, storageId, snapshot.title.id, file.fileId, file.directoryId, file.seasonNumber, file.acquiredAt]);
+             WHERE media_saved_files.acquired_at IS NULL OR excluded.acquired_at >= media_saved_files.acquired_at`, [accountId, storageId, snapshot.title.id, file.fileId, file.directoryId, file.seasonNumber, file.acquiredAt]);
           }
 
         }
@@ -1150,18 +1165,18 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   async recordMediaCompletion(state: TrackedSeasonState, completedAt: string, legacyAt: string | null): Promise<void> {
     await this.ensureSchema();
     await this.pool.query("UPDATE tracked_seasons SET payload = payload || jsonb_strip_nulls(jsonb_build_object(" +
-      "'legacyCompletedAt', coalesce(payload->>'legacyCompletedAt', $1::text), " +
+      "'legacyCompletedAt', coalesce($1::text, payload->>'legacyCompletedAt'), " +
       "'lastWorkCompletedAt', greatest(payload->>'lastWorkCompletedAt', $2::text))) " +
-      "WHERE id = $3 AND account_id = $4 AND connected_storage_id = $5 " +
+      "WHERE id = $3 AND account_id = $4 AND connected_storage_id = $5 AND jsonb_typeof(payload) = 'object' " +
       "AND (coalesce(payload->>'lastWorkCompletedAt', '') < $2 " +
-      "OR ($1 IS NOT NULL AND payload->>'legacyCompletedAt' IS NULL))",
+      "OR ($1::text IS NOT NULL AND payload->>'legacyCompletedAt' IS DISTINCT FROM $1::text))",
     [legacyAt, completedAt, state.season.id, state.accountId, state.connectedStorageId ?? UNSCOPED_STORAGE]);
   }
 
   async getLatestAcquisitionRun(state: TrackedSeasonState): Promise<WorkflowRun | undefined> {
     await this.ensureSchema();
     const runs = await this.selectWorkflowRuns(this.pool, state.season.id, state.connectedStorageId ?? UNSCOPED_STORAGE);
-    return runs.filter((run) => ["type1_package_init", "type2_init", "type3_monitor", "movie_init", "replace_request"].includes(run.kind))
+    return runs.filter((run) => typeof run?.startedAt === "string" && ["type1_package_init", "type2_init", "type3_monitor", "movie_init", "replace_request"].includes(run.kind))
       .sort((left, right) => right.startedAt.localeCompare(left.startedAt))[0];
   }
 
@@ -1171,80 +1186,57 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
   ): Promise<TrackedSeasonState | null> {
     const scope = normalizeScope(scopeArg);
     await this.ensureSchema();
-    const result = await this.pool.query(
-      "SELECT payload, connected_storage_id FROM tracked_seasons " +
+    const result = await this.pool.query<LibrarySeasonRow>(
+      "SELECT id, media_title_id, payload, account_id, connected_storage_id FROM tracked_seasons " +
         "WHERE id = $1 AND account_id = $2 AND ($3::text IS NULL OR connected_storage_id = $3)",
       [trackedSeasonId, scope.accountId, scope.connectedStorageId],
     );
-    const row = result.rows[0];
-    if (!row) {
-      return null;
-    }
-    const season = row.payload as TrackedSeason;
-    // Hides rows the previous janitor wrote.
-    if (isStagingJanitorId(season.id)) {
-      return null;
-    }
-    const title = await this.requireTitle(this.pool, season);
-    return {
-      accountId: scope.accountId,
-      connectedStorageId: storageFromColumn(row.connected_storage_id),
-      title,
-      season,
-      episodes: await this.selectEpisodeStates(this.pool, season.id, (row.connected_storage_id as string | null) ?? UNSCOPED_STORAGE),
-    };
+    return result.rows[0] ? this.readLibrarySeason(result.rows[0]) : null;
   }
 
-  async listTrackedSeasonStates(
-    scopeArg: ScopeArg = undefined,
-  ): Promise<TrackedSeasonState[]> {
+  async listTrackedSeasonStates(scopeArg: ScopeArg = undefined): Promise<TrackedSeasonState[]> {
     const scope = normalizeScope(scopeArg);
     await this.ensureSchema();
-    const result = await this.pool.query(
-      "SELECT payload, connected_storage_id FROM tracked_seasons " +
+    const result = await this.pool.query<LibrarySeasonRow>(
+      "SELECT id, media_title_id, payload, account_id, connected_storage_id FROM tracked_seasons " +
         "WHERE account_id = $1 AND ($2::text IS NULL OR connected_storage_id = $2)",
       [scope.accountId, scope.connectedStorageId],
     );
-    const states: TrackedSeasonState[] = [];
-    for (const row of result.rows) {
-      const season = row.payload as TrackedSeason;
-      // Hides rows the previous janitor wrote.
-      if (isStagingJanitorId(season.id)) {
-        continue;
-      }
-      states.push({
-        accountId: scope.accountId,
-        connectedStorageId: storageFromColumn(row.connected_storage_id),
-        title: await this.requireTitle(this.pool, season),
-        season,
-        episodes: await this.selectEpisodeStates(this.pool, season.id, (row.connected_storage_id as string | null) ?? UNSCOPED_STORAGE),
-      });
-    }
-    return states.sort(compareTrackedSeasonStates);
+    return this.readLibrarySeasons(result.rows);
   }
 
   async listAllTrackedSeasonStates(): Promise<TrackedSeasonState[]> {
     await this.ensureSchema();
-    const result = await this.pool.query(
-      "SELECT payload, account_id, connected_storage_id FROM tracked_seasons",
+    const result = await this.pool.query<LibrarySeasonRow>(
+      "SELECT id, media_title_id, payload, account_id, connected_storage_id FROM tracked_seasons",
     );
+    return this.readLibrarySeasons(result.rows);
+  }
+
+  private async readLibrarySeasons(rows: LibrarySeasonRow[]): Promise<TrackedSeasonState[]> {
     const states: TrackedSeasonState[] = [];
-    for (const row of result.rows) {
-      const season = row.payload as TrackedSeason;
-      // Hides rows the previous janitor wrote.
-      if (isStagingJanitorId(season.id)) {
-        continue;
-      }
-      const accountId = (row.account_id as string | undefined) ?? DEFAULT_ACCOUNT_ID;
-      states.push({
-        accountId,
-        connectedStorageId: storageFromColumn(row.connected_storage_id),
-        title: await this.requireTitle(this.pool, season),
-        season,
-        episodes: await this.selectEpisodeStates(this.pool, season.id, (row.connected_storage_id as string | null) ?? UNSCOPED_STORAGE),
-      });
+    for (const row of rows) {
+      const state = await this.readLibrarySeason(row);
+      if (state) states.push(state);
     }
     return states.sort(compareTrackedSeasonStates);
+  }
+
+  private async readLibrarySeason(row: LibrarySeasonRow): Promise<TrackedSeasonState | null> {
+    if (isStagingJanitorId(row.id)) return null;
+    const season = readTrackedSeason(row.payload, row.id, row.media_title_id);
+    const payload = await this.selectOne<unknown>(this.pool, "SELECT payload FROM media_titles WHERE id = $1", [season.mediaTitleId]);
+    const title = readMediaTitle(payload, season.mediaTitleId);
+    if (!title) {
+      console.error("[library] invalid or missing media title", season.mediaTitleId, season.id);
+      return null;
+    }
+    const episodes = await this.selectEpisodeStates(this.pool, season.id, row.connected_storage_id ?? UNSCOPED_STORAGE);
+    return {
+      accountId: row.account_id ?? DEFAULT_ACCOUNT_ID,
+      connectedStorageId: storageFromColumn(row.connected_storage_id),
+      title, season, episodes: episodes.length ? episodes : readEpisodePayloads([legacyObject(row.payload)?.episodes]),
+    };
   }
 
   async listEpisodeStates(
@@ -1263,7 +1255,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         "AND ($3::text IS NULL OR e.connected_storage_id = $3)",
       [trackedSeasonId, scope.accountId, scope.connectedStorageId],
     );
-    return episodes.sort((a, b) => episodeNumberFromCode(a.episodeCode) - episodeNumberFromCode(b.episodeCode));
+    return readEpisodePayloads(episodes);
   }
 
   async appendWorkflowNotification(notification: NotificationEvent): Promise<boolean> {
@@ -2319,7 +2311,7 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       "SELECT payload FROM episode_states WHERE tracked_season_id = $1 AND connected_storage_id = $2",
       [trackedSeasonId, connectedStorageId],
     );
-    return episodes.sort((a, b) => episodeNumberFromCode(a.episodeCode) - episodeNumberFromCode(b.episodeCode));
+    return readEpisodePayloads(episodes);
   }
 
   private async selectWorkflowRuns(
