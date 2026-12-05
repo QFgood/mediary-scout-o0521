@@ -793,7 +793,9 @@ async function patrolTrackedState(args: {
     if (state.title.source === "anilist" && (!episodes.length || season.latestAiredEpisode === 0)) return null;
     if (state.season.status === "completed" && season.totalEpisodes === state.season.totalEpisodes &&
         JSON.stringify(state.title.finalSeasonEpisodes) === JSON.stringify(priorTitle.finalSeasonEpisodes) &&
-        state.title.anilistStatus === priorTitle.anilistStatus) return null;
+        state.title.anilistStatus === priorTitle.anilistStatus && state.title.tmdbStatus === priorTitle.tmdbStatus &&
+        state.title.releaseDate === priorTitle.releaseDate &&
+        JSON.stringify(state.title.seasonAirDates) === JSON.stringify(priorTitle.seasonAirDates)) return null;
     const workflowRunId = input.createWorkflowRunId?.() ?? crypto.randomUUID();
     const startedAt = now();
     const staleActiveRunStartedBefore = staleStartedBefore(

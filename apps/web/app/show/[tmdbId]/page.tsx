@@ -1,4 +1,5 @@
-import { MediaCleanupInfo } from "../../../components/media-cleanup-info";
+import { ManualCleanupButton } from "../../../components/manual-cleanup-button";
+import { MediaCleanupInfo, releaseStatusLabels } from "../../../components/media-cleanup-info";
 import { loadTitleSchedule } from "../../../lib/agent-api/library-completion";
 import Link from "next/link";
 import { connection } from "next/server";
@@ -51,7 +52,7 @@ const seasonBadge = {
   untracked: null,
   missing: { label: "缺集", tone: "amber" },
   airing: { label: "追更中", tone: "indigo" },
-  complete: { label: "已完结", tone: "green" },
+  complete: { label: "已全部入库", tone: "green" },
 } as const;
 
 export default function ShowPage({
@@ -235,9 +236,7 @@ function TvHub({
           {badge ? (
             <div className="hub-badges">
               <span className={`hub-badge tone-${badge.tone}`}>{badge.label}</span>
-              {view.airing && view.aggregate === "partial" ? (
-                <span className="hub-badge tone-indigo">追更中</span>
-              ) : null}
+              <span className="hub-badge tone-indigo">{releaseStatusLabels[schedule.releaseStatus]}</span>
               <SwapBadge tmdbId={view.tmdbId} mediaType="tv" storageId={storageId} />
             </div>
           ) : null}
@@ -281,12 +280,13 @@ function TvHub({
 
       <div className="hub-body">
         <MediaCleanupInfo schedule={schedule} />
+        {schedule.cleanupTarget && !isDemoMode() && <ManualCleanupButton target={schedule.cleanupTarget} basePath={basePath} />}
         {view.overview ? <MovieSynopsis overview={view.overview} /> : null}
       </div>
 
       <section className="hub-seasons" aria-label="季列表">
         <ul className="hub-season-list">
-          <SeasonRowsWithSwap view={view} storageId={storageId} basePath={basePath} />
+          <SeasonRowsWithSwap view={view} storageId={storageId} basePath={basePath} seasons={schedule.seasons} />
         </ul>
       </section>
       {view.aggregate !== "untracked" ? (
@@ -368,7 +368,7 @@ function MovieHub({
             </div>
             <div className="hub-title-block">
               <div className="hub-badges">
-                <span className={`hub-badge tone-${meta.tone}`}>{meta.label}</span>
+                <span className={`hub-badge tone-${meta.tone}`}>{schedule.releaseStatus === "upcoming" ? releaseStatusLabels.upcoming : meta.label}</span>
                 {view.state !== "untracked" ? (
                   <SwapBadge tmdbId={view.tmdbId} mediaType="movie" storageId={storageId} />
                 ) : null}
@@ -404,6 +404,7 @@ function MovieHub({
         </div>
         <div className="hub-body">
         <MediaCleanupInfo schedule={schedule} />
+        {schedule.cleanupTarget && !isDemoMode() && <ManualCleanupButton target={schedule.cleanupTarget} basePath={basePath} />}
           {view.overview ? <MovieSynopsis overview={view.overview} /> : null}
           {chips.length > 0 ? (
             <div className="movie-meta-chips">
@@ -475,6 +476,7 @@ function SeasonRow({
   acquiring,
   swap,
   demoEntry,
+  releaseStatus,
 }: {
   season: TitleHubSeason;
   tmdbId: number;
@@ -486,6 +488,7 @@ function SeasonRow({
   /** Episodes a user asked to replace that are still 待换 (their old file stays). */
   swap: ReadonlySet<string>;
   demoEntry?: DemoAcquisitionEntry | undefined;
+  releaseStatus?: import("@media-track/workflow").ReleaseStatus | undefined;
 }) {
   const total = season.totalEpisodes;
   const aired = Math.min(season.latestAiredEpisode, total);
@@ -500,6 +503,7 @@ function SeasonRow({
     <>
       <span className="season-cell-name">第 {season.seasonNumber} 季</span>
       <span className="season-cell-count">{total} 集</span>
+      {releaseStatus && <span className="hub-badge tone-indigo">{releaseStatusLabels[releaseStatus]}</span>}
       {badge ? (
         <span className={`hub-badge tone-${badge.tone}`}>{badge.label}</span>
       ) : (
@@ -644,10 +648,12 @@ async function SeasonRowsWithSwap({
   view,
   storageId,
   basePath,
+  seasons,
 }: {
   view: TitleHubView;
   storageId: string | undefined;
   basePath: string;
+  seasons: Awaited<ReturnType<typeof loadTitleSchedule>>["seasons"];
 }) {
   const messages = view.aggregate === "untracked" ? null : await loadTitleMessages(view.tmdbId, "tv", storageId);
   const swap = new Set(messages?.thread.pendingReplacements ?? []);
@@ -657,6 +663,7 @@ async function SeasonRowsWithSwap({
         <SeasonRow
           key={season.seasonNumber}
           season={season}
+          releaseStatus={seasons[season.seasonNumber]}
           tmdbId={view.tmdbId}
           storageId={storageId}
           basePath={basePath}

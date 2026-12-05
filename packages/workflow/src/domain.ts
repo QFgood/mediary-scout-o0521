@@ -82,6 +82,8 @@ export interface MediaTitle {
   releaseDate?: string | null;
   /** Native AniList movie release state; a year-only date must never be guessed. */
   anilistStatus?: string;
+  tmdbStatus?: string;
+  seasonAirDates?: Record<number, string>;
   /** Verified final TMDB episode counts by regular season, only for ended titles. */
   finalSeasonEpisodes?: Record<number, number>;
   /** Scraped artwork/metadata — durable product state, read straight from the DB. */
@@ -100,6 +102,11 @@ export interface TrackedSeason {
   totalEpisodes: number;
   latestAiredEpisode: number;
   latestAiredSource: LatestAiredSource;
+  firstAirDate?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  /** Durable fallback for a complete library entry predating episode timestamps. */
+  legacyCompletedAt?: string;
   /** Original selection retained when a reviewed AniList entry maps to this TMDB season.
    * Stored in the existing season JSON payload; no migration or fake TMDB ID. */
   metadataOrigin?: {

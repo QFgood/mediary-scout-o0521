@@ -1,4 +1,8 @@
-import type { mediaCleanupSchedule } from "@media-track/workflow";
+import type { ReleaseStatus, mediaCleanupSchedule } from "@media-track/workflow";
+
+export const releaseStatusLabels: Record<ReleaseStatus, string> = {
+  upcoming: "未上映 / 预约中", airing: "连载中", completed: "已完结", unknown: "播出状态待确认",
+};
 
 const dateFormat = new Intl.DateTimeFormat("sv-SE", {
   timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",

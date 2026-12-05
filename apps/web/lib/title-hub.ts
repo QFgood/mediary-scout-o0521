@@ -1,5 +1,7 @@
 import {
+  backfillLibraryCompletions,
   createTmdbMetadataProvider,
+  workReleaseStatus,
   getTrackedSeasonStatusView,
   isMovieUnreleased,
   isUserVisibleWorkflowKind,
@@ -459,8 +461,9 @@ export async function getLibraryWall(storageId?: string): Promise<LibraryWallEnt
   const repository = getWorkflowRepository();
   const scope = await getActiveWorkspaceScope(storageId);
   await ensureDemoSeeded(repository);
-  const now = new Date().toISOString();
+  const now = new Date();
   const states = await repository.listTrackedSeasonStates(scope);
+  await backfillLibraryCompletions(repository, states);
   const byTitle = new Map<string, typeof states>();
   for (const state of states) {
     const key = mediaKey(state.title);
@@ -498,7 +501,7 @@ export async function getLibraryWall(storageId?: string): Promise<LibraryWallEnt
     }
     // An unreleased movie is 预定 (reserved), not 有缺集 — its anchor reads aired=1
     // but it simply hasn't come out yet.
-    const unreleased = title.anilistStatus === "NOT_YET_RELEASED" || title.type === "movie" && isMovieUnreleased(title.releaseDate, now, title.anilistStatus);
+    const unreleased = workReleaseStatus(titleStates, now) === "upcoming";
     entries.push({
       tmdbId,
       ...(title.anilistId === undefined ? {} : { anilistId: title.anilistId }),

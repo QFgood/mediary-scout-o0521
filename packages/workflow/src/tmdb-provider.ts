@@ -214,6 +214,7 @@ interface TmdbTvDetails {
   seasons?: Array<{
     season_number?: number;
     episode_count?: number;
+    air_date?: string;
   }>;
   genres: number[];
   origin_country: string[];
@@ -221,6 +222,7 @@ interface TmdbTvDetails {
 
 interface TmdbSeasonDetails {
   season_number: number;
+  air_date?: string;
   episodes?: Array<{
     episode_number?: number;
     air_date?: string | null;
@@ -253,6 +255,7 @@ interface TmdbMovieDetails {
   title: string;
   original_title: string;
   release_date: string;
+  status?: string;
   overview: string;
   poster_path: string | null;
   backdrop_path: string | null;
@@ -425,6 +428,12 @@ export function createTmdbSearchProviderFromEnv(env: NodeJS.ProcessEnv = process
   return new TmdbSearchProvider({ readToken });
 }
 
+function firstAirDates(details: TmdbTvDetails): Pick<MediaTitle, "seasonAirDates"> {
+  const entries = (details.seasons ?? []).flatMap(({ season_number, air_date }) =>
+    season_number !== undefined && air_date ? [[season_number, air_date] as const] : []);
+  return entries.length ? { seasonAirDates: Object.fromEntries(entries) } : {};
+}
+
 function finalCatalog(details: TmdbTvDetails): Pick<MediaTitle, "finalSeasonEpisodes"> {
   if (details.status !== "Ended" || details.in_production === true) return {};
   const seasons = (details.seasons ?? []).filter((season) => (season.season_number ?? 0) > 0);
@@ -478,6 +487,9 @@ export async function prepareTrackingTarget(input: TvTrackingTargetInput): Promi
       tmdbId: details.id,
       type: tvMediaType(details),
       ...finalCatalog(details),
+      ...firstAirDates(details),
+      ...(details.status ? { tmdbStatus: details.status } : {}),
+      ...(details.first_air_date ? { releaseDate: details.first_air_date } : {}),
       originCountries: details.origin_country,
       title,
       originalTitle: normalizeTitle(details.original_name) || title,
@@ -501,6 +513,7 @@ export async function prepareTrackingTarget(input: TvTrackingTargetInput): Promi
       totalEpisodes,
       latestAiredEpisode,
       latestAiredSource,
+      ...(seasonDetails.air_date ? { firstAirDate: seasonDetails.air_date } : {}),
     },
     // Quality preference NEVER enters the keyword (search-methodology law): it
     // filters out title matches and drifts to same-quality wrong works. Quality
@@ -575,6 +588,7 @@ export async function prepareMovieTarget(input: {
       originalTitle: normalizeTitle(details.original_title) || title,
       year: yearFromDate(details.release_date),
       releaseDate: details.release_date || null,
+      ...(details.status ? { tmdbStatus: details.status } : {}),
       aliases: aliasList(title, details.original_title),
       posterPath: details.poster_path,
       backdropPath: details.backdrop_path,
@@ -636,6 +650,9 @@ export async function prepareSeriesTarget(input: {
       tmdbId: details.id,
       type: tvMediaType(details),
       ...finalCatalog(details),
+      ...firstAirDates(details),
+      ...(details.status ? { tmdbStatus: details.status } : {}),
+      ...(details.first_air_date ? { releaseDate: details.first_air_date } : {}),
       originCountries: details.origin_country,
       title,
       originalTitle: normalizeTitle(details.original_name) || title,
@@ -687,6 +704,8 @@ function parseTvDetails(value: unknown): TmdbTvDetails {
     name: stringValue(value["name"]),
     original_name: stringValue(value["original_name"]),
     first_air_date: stringValue(value["first_air_date"]),
+    status: stringValue(value["status"]),
+    in_production: value["in_production"] === true,
     number_of_episodes: numberValue(value["number_of_episodes"]),
     overview: stringValue(value["overview"]),
     poster_path: optionalStringOrNull(value["poster_path"]),
@@ -718,6 +737,7 @@ function parseMovieDetails(value: unknown): TmdbMovieDetails {
     title: stringValue(value["title"]),
     original_title: stringValue(value["original_title"]),
     release_date: stringValue(value["release_date"]),
+    status: stringValue(value["status"]),
     overview: stringValue(value["overview"]),
     poster_path: optionalStringOrNull(value["poster_path"]),
     backdrop_path: optionalStringOrNull(value["backdrop_path"]),
@@ -743,6 +763,7 @@ function parseSeasonDetails(value: unknown): TmdbSeasonDetails {
   }
   return {
     season_number: numberValue(value["season_number"]),
+    air_date: stringValue(value["air_date"]),
     episodes: Array.isArray(value["episodes"])
       ? value["episodes"].filter(isRecord).map(optionalSeasonEpisode)
       : [],
@@ -935,10 +956,12 @@ function optionalEpisodePointer(value: Record<string, unknown>): {
 function optionalSeasonSummary(value: Record<string, unknown>): {
   season_number?: number;
   episode_count?: number;
+  air_date?: string;
 } {
   const summary: {
     season_number?: number;
     episode_count?: number;
+    air_date?: string;
   } = {};
   const seasonNumber = optionalNumberValue(value["season_number"]);
   if (seasonNumber !== undefined) {
@@ -948,6 +971,8 @@ function optionalSeasonSummary(value: Record<string, unknown>): {
   if (episodeCount !== undefined) {
     summary.episode_count = episodeCount;
   }
+  const airDate = stringValue(value["air_date"]);
+  if (airDate) summary.air_date = airDate;
   return summary;
 }
 
