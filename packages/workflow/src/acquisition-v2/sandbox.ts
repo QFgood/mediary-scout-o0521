@@ -1424,8 +1424,7 @@ export class TaskSandbox {
 
   private assertReplacementReported(): void {
     if (this.replace) {
-      const nothingRequested = this.replace.hasMessages && this.replaceEpisodes().length === 0;
-      if (nothingRequested || (this.replace.untaggedMessages > 0 && !this.identifiedThisRun())) {
+      if (this.replacementIdentificationPending()) {
         throw new Error(
           "SANDBOX_NO_EPISODE_IDENTIFIED: work out from the user's words which episode(s) they mean, call rejectCurrentSource for them (a group with fileIds: [] for an episode with no file), then reportReplacement",
         );
@@ -1437,6 +1436,27 @@ export class TaskSandbox {
         );
       }
     }
+  }
+
+  /** Unresolved feedback still needs source judgment before cheap wrap-up. */
+  replacementNeedsJudgment(): boolean {
+    return this.replacementIdentificationPending() || this.unreportedReplaceEpisodes().length > 0;
+  }
+
+  private replacementIdentificationPending(): boolean {
+    return this.replace !== undefined && (
+      (this.replace.hasMessages && this.replaceEpisodes().length === 0) ||
+      (this.replace.untaggedMessages > 0 && !this.identifiedThisRun())
+    );
+  }
+
+  /** Confirm that the reread sees a newly materialized file from this candidate. */
+  hasLandedCandidate(candidateId: string, files: ReadonlyArray<{ id: string }>): boolean {
+    return files.some(({ id }) => {
+      const place = this.filePlace.get(id);
+      return this.materializedBy.get(id) === candidateId && place !== "thrown" &&
+        (!this.leftoverDiscarded || place === "kept");
+    });
   }
 
   /** Requested or rejected episodes with no reportReplacement yet, in request order. */
@@ -2168,7 +2188,7 @@ export class TaskSandbox {
    *  落点择优,重试只在可用时才落重试那份:重试可用→取重试那份;重试仍坏→落首搜那份
    *  (不把手里那份换成更坏的结果);两次都抛→抛第二次的错(orchestrator 按「无预搜」
    *  降级,agent 自己搜)。 */
-  async primeRawSnapshot(keyword: string): Promise<void> {
+  async primeRawSnapshot(keyword: string, options: { fallback?: boolean } = {}): Promise<void> {
     const normalized = normalizeSearchKeyword(keyword);
     // Perform the search WITHOUT marking it as seen by the agent (don't add to
     // seenKeywords) — so it doesn't consume the distinct search budget.
@@ -2179,7 +2199,7 @@ export class TaskSandbox {
     } catch (error) {
       searchError = error;
     }
-    if (snapshot === undefined || !isSnapshotEvidenceUsable(snapshot)) {
+    if (!options.fallback && (snapshot === undefined || !isSnapshotEvidenceUsable(snapshot))) {
       this.hadExtraSearch = true;
       await new Promise((resolve) => setTimeout(resolve, this.presearchRetryDelayMs));
       try {
@@ -2200,6 +2220,7 @@ export class TaskSandbox {
         outcome: "error",
         note: searchError instanceof Error ? searchError.message : String(searchError),
       });
+      if (options.fallback) return;
       throw searchError;
     }
     this.logSearch(keyword, { outcome: "ok", snapshot });
@@ -2211,8 +2232,9 @@ export class TaskSandbox {
     // Record in observed snapshots so transferCandidate can resolve candidate ids
     this.observedSnapshots.set(snapshot.id, snapshot);
 
-    // Store for viewResourceSnapshot
-    this.rawSnapshot = snapshot;
+    // Do not replace usable alias evidence with a failed fallback response.
+    if (!options.fallback || isSnapshotEvidenceUsable(snapshot) || this.rawSnapshot === null ||
+      !isSnapshotEvidenceUsable(this.rawSnapshot)) this.rawSnapshot = snapshot;
   }
 
   /** Read-only tool: view the pre-warmed raw snapshot as a structured document.
@@ -2227,7 +2249,7 @@ export class TaskSandbox {
     const { id, keyword } = view.snapshot;
     return {
       document: [
-        `📋 Raw snapshot ${id} (${view.total} candidates):`,
+        `📋 Raw snapshot ${id} (${view.total} candidates), keyword: ${keyword.replace(/\s+/g, " ")}`,
         formatResourceCandidates(view.snapshot, view.total),
         sourceHealthWarning(view.snapshot.sourceHealth),
         view.legend,

@@ -187,12 +187,65 @@ export function createAgentProviderConfig(options: AgentModelOptions = {}): {
   return { providerSettings, modelId: options.modelId!.trim() };
 }
 
+// Learn capability per endpoint, across runs and model instances. Store no headers,
+// API keys or response bodies. A gateway can serve several model IDs at this URL.
+const endpointsWithoutThinkingControl = new Set<string>();
+const thinkingVariants = new WeakMap<object, () => LanguageModel>();
+
+function createThinkingDisabledFetch(baseFetch: typeof fetch): typeof fetch {
+  return async (input, init) => {
+    // The OpenAI-compatible SDK passes the URL and a serialized JSON body.
+    if (init?.method?.toUpperCase() !== "POST" || typeof init.body !== "string") return baseFetch(input, init);
+    const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+    const endpoint = url.origin + url.pathname;
+    if (!/\/chat\/completions\/?$/.test(url.pathname) || endpointsWithoutThinkingControl.has(endpoint)) {
+      return baseFetch(input, init);
+    }
+
+    let body: unknown;
+    try {
+      body = JSON.parse(init.body);
+    } catch {
+      return baseFetch(input, init);
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) return baseFetch(input, init);
+
+    const headers = new Headers(init.headers);
+    headers.delete("content-length");
+    const response = await baseFetch(input, { ...init, headers, body: JSON.stringify({ ...body, enable_thinking: false }) });
+    if (response.status !== 400) return response;
+
+    const errorText = await response.clone().text().catch(() => "");
+    const fieldMentioned = /enable_thinking/i.test(errorText);
+    if (!fieldMentioned && !/unknown parameter|extra_forbidden|additional properties (?:are )?not allowed/i.test(errorText)) {
+      return response;
+    }
+    if (fieldMentioned) endpointsWithoutThinkingControl.add(endpoint);
+    // Replay exactly the SDK's original payload and options once. If a generic
+    // validation error disappears, the injected field was the cause.
+    const fallback = await baseFetch(input, init);
+    if (fallback.ok) endpointsWithoutThinkingControl.add(endpoint);
+    return fallback;
+  };
+}
+
+/** Reuse the original model when its factory does not expose an OpenAI transport. */
+export function withoutAgentThinking(model: LanguageModel): LanguageModel {
+  return typeof model === "object" ? thinkingVariants.get(model)?.() ?? model : model;
+}
+
 /** Build the live LanguageModel from explicit options (DB settings). Honors the
  *  user's Settings → AI 模型 config (BYO self-host). Throws the agnostic config
  *  error when baseURL/modelId are missing. */
 export function createAgentModel(options: AgentModelOptions = {}): LanguageModel {
   const { providerSettings, modelId } = createAgentProviderConfig(options);
-  return createOpenAICompatible(providerSettings)(modelId);
+  const model = createOpenAICompatible(providerSettings)(modelId);
+  let variant: LanguageModel | undefined;
+  thinkingVariants.set(model, () => variant ??= createOpenAICompatible({
+    ...providerSettings,
+    fetch: createThinkingDisabledFetch(providerSettings.fetch ?? globalThis.fetch),
+  })(modelId));
+  return model;
 }
 
 /** An env value counts as「没配置」when it is unset OR blank — the shipped
@@ -244,8 +297,7 @@ export function createAgentModelFromEnv(env: NodeJS.ProcessEnv = process.env): L
   // 本工厂服务直接读 env 的调用方（worker 直连 / CLI / §6a 脚本），不能只靠
   // web 层防护。回落分支无需处理 —— FREE_LLM_PRESET 本身无 key。
   if (isFreeLlmPreset(options)) delete options.apiKey;
-  const { providerSettings, modelId: id } = createAgentProviderConfig(options);
-  return createOpenAICompatible(providerSettings)(id);
+  return createAgentModel(options);
 }
 
 /**

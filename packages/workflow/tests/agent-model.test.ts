@@ -486,3 +486,71 @@ describe("agent-model — HTTP 200 error-envelope normalization (Kilo/OpenRouter
   });
 });
 
+
+describe("per-stage thinking control", () => {
+  const completion = () => Response.json({
+    id: "ok", model: "test", choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+  });
+
+  it("changes only the derived model's POST body and preserves model and authentication", async () => {
+    const { generateText } = await import("ai");
+    const { withoutAgentThinking } = await import("../src/agent-model.js");
+    const payloads: unknown[] = [];
+    const model = createAgentModel({
+      baseURL: "https://thinking-supported.test/v1", modelId: "qwen", apiKey: "test-key",
+      fetch: async (input, init) => {
+        expect(input).toBe("https://thinking-supported.test/v1/chat/completions");
+        expect(new Headers(init?.headers).get("authorization")).toBe("Bearer test-key");
+        payloads.push(JSON.parse(String(init?.body)));
+        return completion();
+      },
+    });
+    await generateText({ model, prompt: "same prompt" });
+    const derived = withoutAgentThinking(model);
+    expect(withoutAgentThinking(model)).toBe(derived);
+    await generateText({ model: derived, prompt: "same prompt" });
+    expect(payloads[0]).not.toHaveProperty("enable_thinking");
+    expect(payloads[1]).toEqual({ ...(payloads[0] as object), enable_thinking: false });
+  });
+
+  it.each([
+    ["specific", "Unknown parameter: 'enable_thinking'"],
+    ["generic", "extra_forbidden"],
+  ])("retries a %s HTTP 400 once and remembers the endpoint across models", async (name, message) => {
+    const { generateText } = await import("ai");
+    const { withoutAgentThinking } = await import("../src/agent-model.js");
+    const flags: unknown[] = [];
+    const options = {
+      baseURL: `https://thinking-unsupported-${name}.test/v1`, modelId: "gateway-model",
+      fetch: async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const flag = JSON.parse(String(init?.body)).enable_thinking;
+        flags.push(flag);
+        return flag === false ? Response.json({ error: { message } }, { status: 400 }) : completion();
+      },
+    };
+    for (const modelId of ["gateway-model", "another-model"]) {
+      const model = withoutAgentThinking(createAgentModel({ ...options, modelId }));
+      await expect(generateText({ model, prompt: "test", maxRetries: 0 })).resolves.toMatchObject({ text: "ok" });
+    }
+    expect(flags).toEqual([false, undefined, undefined]);
+  });
+
+  it("preserves an unrelated HTTP 400 without retrying or disabling capability", async () => {
+    const { generateText } = await import("ai");
+    const { withoutAgentThinking } = await import("../src/agent-model.js");
+    const flags: unknown[] = [];
+    const model = withoutAgentThinking(createAgentModel({
+      baseURL: "https://thinking-bad-prompt.test/v1", modelId: "qwen",
+      fetch: async (_input, init) => {
+        flags.push(JSON.parse(String(init?.body)).enable_thinking);
+        return flags.length === 1
+          ? Response.json({ error: { message: "Prompt exceeds context length" } }, { status: 400 })
+          : completion();
+      },
+    }));
+    await expect(generateText({ model, prompt: "long", maxRetries: 0 })).rejects.toMatchObject({ statusCode: 400 });
+    expect(flags).toEqual([false]);
+    await generateText({ model, prompt: "short", maxRetries: 0 });
+    expect(flags).toEqual([false, false]);
+  });
+});
