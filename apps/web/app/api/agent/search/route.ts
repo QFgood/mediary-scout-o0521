@@ -5,6 +5,7 @@ import { agentApiGuard } from "../../../../lib/agent-api/guard";
 import { getOwnerAccountId } from "../../../../lib/agent-api/owner";
 import { lookupAniListOriginalNames } from "../../../../lib/anilist/name-lookup";
 import { getAniListSearchView } from "../../../../lib/anilist/search";
+import { loadAniListSearchStatus } from "../../../../lib/anilist/search-status";
 import { getAniListClient } from "../../../../lib/anilist/server-client";
 import { isMovieUnreleased, tmdbMediaIdentity } from "@media-track/workflow";
 import { getAgentMediaSearchProvider } from "../../../../lib/agent-api/search";
@@ -37,7 +38,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({
         source,
         items: await Promise.all(view.candidates.map(async (media) => ({
-          ...await lookup({ source: "anilist", externalId: String(media.anilistId) }),
+          ...await loadAniListSearchStatus(media, lookup),
           anilistId: media.anilistId,
           title: media.title,
           originalTitle: media.originalTitle,
@@ -46,6 +47,7 @@ export async function GET(request: NextRequest) {
           overview: media.overview,
           posterUrl: media.posterUrl,
           episodeCount: media.episodeCount,
+          ...(media.seasonCount ? { seasonCount: media.seasonCount } : {}),
           ...(media.format ? { format: media.format } : {}),
           reserve: media.status === "NOT_YET_RELEASED" ||
             (media.mediaType === "movie" && isMovieUnreleased(media.releaseDate, now, media.status ?? undefined)),

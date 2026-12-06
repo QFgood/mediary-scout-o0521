@@ -4,8 +4,9 @@ import { SearchLoadComplete } from "./search-load-status";
 import Link from "next/link";
 import { TriangleAlert } from "lucide-react";
 import { mediaHref } from "@media-track/workflow/scope";
-import { getAniListSearchView } from "../lib/anilist/search";
-import { isAniListSeriesFormat, type AniListMetadata } from "../lib/anilist/mapper";
+import { getAniListSearchView, type AniListSearchCandidate } from "../lib/anilist/search";
+import { loadAniListSearchStatus } from "../lib/anilist/search-status";
+import { isAniListSeriesFormat } from "../lib/anilist/mapper";
 import { AniListSeasonPicker } from "./anilist-season-picker";
 import { getAniListAcquisitionTarget } from "../lib/anilist/task";
 import { metadataSearchHref } from "../lib/metadata/types";
@@ -37,8 +38,7 @@ export async function AniListResults({ query, selectedId, basePath, storageId, a
   );
   const scope = await getActiveWorkspaceScope(storageId);
   const lookup = await loadLibrarySearch(getWorkflowRepository(), scope.accountId ?? DEFAULT_ACCOUNT_ID, scope.connectedStorageId ?? null);
-  const dates = await Promise.all(view.candidates.map(async ({ anilistId }) =>
-    (await lookup({ source: "anilist", externalId: String(anilistId) })).lastSavedAt));
+  const statuses = await Promise.all(view.candidates.map((media) => loadAniListSearchStatus(media, lookup)));
   return (
     <section className="search-results" aria-label="AniList 搜索结果">
       <div className="section-heading"><div><h2>结果</h2><p>{view.candidates.length} 个候选 · 来自 AniList</p></div></div>
@@ -46,7 +46,7 @@ export async function AniListResults({ query, selectedId, basePath, storageId, a
       {Boolean(view.resolvedQueries?.length) && <p className="panel-note">已按作品原名补充搜索 AniList：{view.resolvedQueries!.join("、")}</p>}
       {view.nameLookupUnavailable && <p className="panel-note">中文名称辅助查询暂未完成，可重试或直接输入日文、英文或罗马字名称。</p>}
       {view.candidates.length ? (
-        <div className="candidate-grid">{view.candidates.map((media, index) => <AniListCandidateCard key={`anilist:${media.anilistId}`} media={media} storageId={storageId} lastSavedAt={dates[index] ?? null} />)}</div>
+        <div className="candidate-grid">{view.candidates.map((media, index) => <AniListCandidateCard key={`anilist:${media.anilistId}`} media={media} storageId={storageId} status={statuses[index]!} />)}</div>
       ) : <div className="quiet-state compact"><strong>没有匹配结果</strong><span>可尝试作品的日文、英文或罗马字名称。</span></div>}
     </section>
   );
@@ -55,11 +55,14 @@ export async function AniListResults({ query, selectedId, basePath, storageId, a
 const SEASONS: Record<string, string> = { WINTER: "冬季", SPRING: "春季", SUMMER: "夏季", FALL: "秋季" };
 const STATUSES: Record<string, string> = { FINISHED: "已完结", RELEASING: "播出中", NOT_YET_RELEASED: "尚未播出", CANCELLED: "已取消", HIATUS: "暂停播出" };
 
-export async function AniListCandidateCard({ media, storageId, lastSavedAt = null }: { media: AniListMetadata; storageId?: string | undefined; lastSavedAt?: string | null }) {
+async function AniListCandidateCard({ media, storageId, status }: {
+  media: AniListSearchCandidate; storageId?: string | undefined; status: Awaited<ReturnType<typeof loadAniListSearchStatus>>;
+}) {
+  const multipleSeasons = (media.seasonCount ?? 0) > 1;
   const compatibility = await getAniListAcquisitionTarget(media);
-  const scope = compatibility.supported ? await getActiveWorkspaceScope(storageId) : undefined;
-  const state = compatibility.supported ? await getWorkflowRepository().getTrackedSeasonState(compatibility.target.season.id, scope) : null;
-  const active = compatibility.supported ? await getWorkflowRepository().findActiveWorkflowRun({
+  const scope = !multipleSeasons && compatibility.supported ? await getActiveWorkspaceScope(storageId) : undefined;
+  const state = !multipleSeasons && compatibility.supported ? await getWorkflowRepository().getTrackedSeasonState(compatibility.target.season.id, scope) : null;
+  const active = !multipleSeasons && compatibility.supported ? await getWorkflowRepository().findActiveWorkflowRun({
     trackedSeasonId: compatibility.target.season.id, kind: compatibility.target.title.type === "movie" ? "movie_init" : "type2_init", ...scope,
   }) : null;
   const externalHref = `https://anilist.co/anime/${media.anilistId}`;
@@ -75,12 +78,15 @@ export async function AniListCandidateCard({ media, storageId, lastSavedAt = nul
         ) : <span>{media.title.slice(0, 4)}</span>}
       </Link>
       <div className="candidate-body">
-        <SavedDateBadge date={lastSavedAt} />
+        <SavedDateBadge date={status.lastSavedAt} />
         <div className="candidate-title-row">
           <div><h3><Link href={detailHref}>{media.title}</Link></h3>
             <p>{media.year ?? "年份未知"} · {media.format ?? "动漫"} · AniList</p></div>
           <div className="candidate-actions">
-            {compatibility.supported && active ? <><AcquiringPoller /><AcquireProgressBadge tmdbId={address!.tmdbId} anilistId={address!.anilistId} seasonNumber={compatibility.target.season.seasonNumber} storageId={storageId} /></>
+            {multipleSeasons && !isDemoMode()
+              ? <><AniListSeasonPicker anilistId={media.anilistId} storageId={storageId} seriesStatus={status.libraryStatus === "acquired" ? "acquired" : "selectable"} />
+                {status.libraryStatus === "acquiring" && <AcquiringPoller />}</>
+              : compatibility.supported && active ? <><AcquiringPoller /><AcquireProgressBadge tmdbId={address!.tmdbId} anilistId={address!.anilistId} seasonNumber={compatibility.target.season.seasonNumber} storageId={storageId} /></>
               : compatibility.supported && compatibility.mode === "native" && isAniListSeriesFormat(media.format) && !isDemoMode()
                 ? <AniListSeasonPicker anilistId={media.anilistId} storageId={storageId} reserve={unreleased} />
               : compatibility.supported && unreleased && !isDemoMode() ? <RequestTrackButton candidateId={`anilist_anime_${media.anilistId}`} anilistId={media.anilistId} storageId={storageId} actionState={state ? "reserved" : "can_reserve"} label={state ? "已预定" : "预定"} />
@@ -91,14 +97,14 @@ export async function AniListCandidateCard({ media, storageId, lastSavedAt = nul
         </div>
         {media.overview ? <p className="candidate-overview">{media.overview}</p> : null}
         <div className="candidate-meta">
-          <span>{media.format === "MOVIE" ? "电影" : media.episodeCount === null ? "集数未定" : `共 ${media.episodeCount} 集`}</span>
-          {media.broadcastSeason ? <span>播出季度：{SEASONS[media.broadcastSeason] ?? media.broadcastSeason}</span> : null}
-          {media.status ? <span>{STATUSES[media.status] ?? media.status}</span> : null}
+          <span>{multipleSeasons ? `共 ${media.seasonCount} 季` : media.format === "MOVIE" ? "电影" : media.episodeCount === null ? "集数未定" : `共 ${media.episodeCount} 集`}</span>
+          {!multipleSeasons && media.broadcastSeason ? <span>播出季度：{SEASONS[media.broadcastSeason] ?? media.broadcastSeason}</span> : null}
+          {!multipleSeasons && media.status ? <span>{STATUSES[media.status] ?? media.status}</span> : null}
         </div>
         {media.aliases.length ? <p className="panel-note">别名：{media.aliases.join(" / ")}</p> : null}
-        <p className="panel-note">{compatibility.supported ? compatibility.mode === "native"
+        {!multipleSeasons && <p className="panel-note">{compatibility.supported ? compatibility.mode === "native"
           ? media.format === "MOVIE" ? "未上映电影支持预定；上映后巡检自动尝试获取。" : "按此 AniList 条目的集数范围获取，后续播出自动追踪。"
-          : `已核验：对应 TMDB 第 ${compatibility.target.season.seasonNumber} 季（${compatibility.target.season.totalEpisodes} 集）` : compatibility.reason}</p>
+          : `已核验：对应 TMDB 第 ${compatibility.target.season.seasonNumber} 季（${compatibility.target.season.totalEpisodes} 集）` : compatibility.reason}</p>}
       </div>
     </article>
   );
