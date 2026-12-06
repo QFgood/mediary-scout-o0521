@@ -104,22 +104,28 @@ function isFutureReleaseDate(value: string | null | undefined, now: Date): boole
   return validTimestamp(value) && Date.parse(value) > now.getTime();
 }
 
+export function isNativeAniListSeriesSeason(state: Pick<TrackedSeasonState, "title" | "season">): boolean {
+  return state.title.tmdbId === null && state.title.type !== "movie" && !!state.season.metadataOrigin;
+}
+
 export function seasonReleaseStatus(state: TrackedSeasonState, now = new Date()): ReleaseStatus {
   const { title, season } = state;
   const episodes = readMediaEpisodes(state.episodes);
-  if (isUpcoming(title, now) || isFutureReleaseDate(season.firstAirDate ?? title.seasonAirDates?.[season.seasonNumber], now) ||
+  const native = isNativeAniListSeriesSeason(state);
+  const aniListStatus = native ? season.metadataOrigin?.status : title.anilistStatus;
+  if ((native ? aniListStatus === "NOT_YET_RELEASED" : isUpcoming(title, now)) || isFutureReleaseDate(season.firstAirDate ?? title.seasonAirDates?.[season.seasonNumber], now) ||
       (season.latestAiredEpisode === 0 && episodes.some((episode) => episode.episodeCode === episodeCode(season.seasonNumber, 1) &&
         isFutureReleaseDate(episode.airDate, now)))) return "upcoming";
   if (title.type === "movie") {
     return title.tmdbStatus === "Released" || title.anilistStatus === "FINISHED" ||
       validTimestamp(title.releaseDate) || episodes.some((episode) => episode.obtained) ? "completed" : "unknown";
   }
-  if (title.anilistStatus === "RELEASING" && title.tmdbId === null) return "airing";
+  if (aniListStatus === "RELEASING" && title.tmdbId === null) return "airing";
   if (episodes.some((episode) => isFutureReleaseDate(episode.airDate, now))) return "airing";
   if (season.totalEpisodes > 0 && (season.latestAiredEpisode >= season.totalEpisodes ||
-      title.anilistStatus === "FINISHED" || title.tmdbStatus === "Ended" ||
+      aniListStatus === "FINISHED" || title.tmdbStatus === "Ended" ||
       title.finalSeasonEpisodes?.[season.seasonNumber] === season.totalEpisodes)) return "completed";
-  if (season.latestAiredEpisode > 0 || title.anilistStatus === "RELEASING") return "airing";
+  if (season.latestAiredEpisode > 0 || aniListStatus === "RELEASING") return "airing";
   return "unknown";
 }
 
@@ -127,9 +133,9 @@ export function workReleaseStatus(states: readonly TrackedSeasonState[], now = n
   states = legacyArray(states).filter(isTrackedState);
   const state = states[0];
   if (!state) return "unknown";
-  if (isUpcoming(state.title, now)) return "upcoming";
+  if (!isNativeAniListSeriesSeason(state) && isUpcoming(state.title, now)) return "upcoming";
   const seasons = states.map((item) => seasonReleaseStatus(item, now));
-  if (state.title.anilistStatus === "RELEASING" || seasons.includes("airing") ||
+  if ((!isNativeAniListSeriesSeason(state) && state.title.anilistStatus === "RELEASING") || seasons.includes("airing") ||
       (seasons.includes("upcoming") && seasons.includes("completed"))) return "airing";
   if (seasons.every((status) => status === "upcoming")) return "upcoming";
   if (seasons.every((status) => status === "completed")) return "completed";
@@ -390,13 +396,17 @@ export type QuarkCleanupResult =
   | { status: "not_found" | "busy" | "unverified" | "not_due" | "quark_unavailable" };
 
 export async function cleanupQuarkWork(
-  input: QuarkCleanupContext & { titleId: string; cutoff?: string; initialStates?: TrackedSeasonState[] },
+  input: QuarkCleanupContext & { titleId: string; seasonNumber?: number; cutoff?: string; initialStates?: TrackedSeasonState[] },
 ): Promise<QuarkCleanupResult> {
   const { repository, scope, storage, now } = input;
   const readStates = async () => (await repository.listTrackedSeasonStates(scope)).filter((item) =>
-    item.title.id === input.titleId && item.connectedStorageId === scope.connectedStorageId);
-  const readFiles = () => scope.connectedStorageId
-    ? repository.listSavedMediaFiles(scope.accountId, scope.connectedStorageId, input.titleId) : Promise.resolve([]);
+    item.title.id === input.titleId && item.connectedStorageId === scope.connectedStorageId &&
+    (input.seasonNumber === undefined || item.season.seasonNumber === input.seasonNumber));
+  const readFiles = async () => {
+    const files = scope.connectedStorageId
+      ? await repository.listSavedMediaFiles(scope.accountId, scope.connectedStorageId, input.titleId) : [];
+    return input.seasonNumber === undefined ? files : files.filter(({ seasonNumber }) => seasonNumber === input.seasonNumber);
+  };
   const validate = (files: SavedMediaRecord[], states: TrackedSeasonState[], completedAt: string | null): "not_due" | "unverified" | "quark_unavailable" | null => {
     if (input.cutoff && (!completedAt || completedAt > input.cutoff)) return "not_due";
     if (!input.cutoff && !files.length && states.every((state) =>
@@ -456,7 +466,7 @@ export async function cleanupQuarkWork(
     }
     const lastSavedAt = completedAt ?? latestMediaDate(latest.map((state) => state.season.lastWorkCompletedAt));
     const result = await repository.untrackTitle(title.tmdbId, scope, title.type === "movie" ? "movie" : "tv",
-      undefined, title.anilistId, { runId, cleanedAt, lastSavedAt });
+      input.seasonNumber, title.anilistId, { runId, cleanedAt, lastSavedAt });
     if (result.status !== "untracked") throw new Error(`Media cleanup could not remove tracking: ${result.status}`);
     committed = true;
     return { status: "cleaned", title: title.title, deletedFiles, removedSeasons: result.removedSeasons, completedAt, cleanedAt };
@@ -477,11 +487,17 @@ export async function cleanupSavedQuarkMedia(
   const cleaned: string[] = [];
   for (const group of groupTrackedWorks(states).values()) {
     const titleId = group[0]!.title.id;
-    try {
-      const result = await cleanupQuarkWork({ ...input, titleId, cutoff, initialStates: group });
-      if (result.status === "cleaned") cleaned.push(result.title);
-    } catch (error) {
-      input.onError?.(error);
+    const perSeason = group.some(isNativeAniListSeriesSeason);
+    const batches = perSeason ? group.map((state) => [state]) : [group];
+    for (const batch of batches) {
+      const seasonNumber = perSeason ? batch[0]!.season.seasonNumber : undefined;
+      try {
+        const result = await cleanupQuarkWork({ ...input, titleId, cutoff, initialStates: batch,
+          ...(seasonNumber === undefined ? {} : { seasonNumber }) });
+        if (result.status === "cleaned") cleaned.push(seasonNumber === undefined ? result.title : `${result.title} 第 ${seasonNumber} 季`);
+      } catch (error) {
+        input.onError?.(error);
+      }
     }
   }
   return cleaned;

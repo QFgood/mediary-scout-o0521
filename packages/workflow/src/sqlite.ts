@@ -1198,7 +1198,8 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
         }
 
         if (cleanup) {
-          this.db.prepare(`DELETE FROM media_saved_files WHERE account_id = ? AND storage_id = ? AND title_key = ?`).run(accountId, storageValue, titleKey);
+          this.db.prepare(`DELETE FROM media_saved_files WHERE account_id = ? AND storage_id = ? AND title_key = ?
+            AND (? IS NULL OR season_number = ?)`).run(accountId, storageValue, titleKey, seasonNumber ?? null, seasonNumber ?? null);
           for (const identity of cleanup.lastSavedAt ? mediaIdentities(states) : []) {
             this.db.prepare(`INSERT INTO media_save_history (account_id, source, external_id, last_saved_at, cleaned_at, title, media_type, completion_verified)
         VALUES (?, ?, ?, ?, ?, ?, ?, 1) ON CONFLICT (account_id, source, external_id) DO UPDATE SET

@@ -110,15 +110,17 @@ export interface TrackedSeason {
   legacyCompletedAt?: string;
   /** Last confirmed whole-work completion, retained for the cleanup archive. */
   lastWorkCompletedAt?: string;
-  /** Original selection retained when a reviewed AniList entry maps to this TMDB season.
+  /** AniList entry backing this season in a native series or a reviewed TMDB mapping.
    * Stored in the existing season JSON payload; no migration or fake TMDB ID. */
   metadataOrigin?: {
     source: "anilist";
     anilistId: number;
     title: string;
     aliases: string[];
+    year?: number | null;
     episodeCount: number;
     evidenceUrl: string;
+    status?: string;
   };
 }
 
@@ -535,6 +537,8 @@ export function reconcileVerifiedFiles(input: {
  * pre-V2 `workflow.ts`; consumed by the V2 runner, queue commands, and worker.
  */
 export interface AcquisitionSeasonScope {
+  metadataOrigin?: TrackedSeason["metadataOrigin"];
+  latestAiredSource?: LatestAiredSource;
   seasonNumber: number;
   totalEpisodes: number;
   latestAiredEpisode: number;

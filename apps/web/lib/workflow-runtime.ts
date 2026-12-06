@@ -4,7 +4,7 @@ import { isAgentMemoryEnabled } from "./agent-memory-server";
 import { getAniListClient } from "./anilist/server-client";
 import { getServiceProxyFetch } from "./service-proxy";
 import { getAniListAcquisitionTarget } from "./anilist/task";
-import { prepareNativeAniListTarget } from "./anilist/native-target";
+import { prepareAniListSeriesSeason, prepareNativeAniListTarget } from "./anilist/native-target";
 import { parseAniListCandidateId } from "./metadata/task-adapter";
 import { cache } from "react";
 import {
@@ -832,6 +832,7 @@ export async function queueCandidateTracking(
   candidateId: string,
   connectedStorageId?: string | null,
   authenticatedAccountId?: string,
+  selectedSeasons?: number[] | "all",
 ): Promise<CandidateTrackingRequestResult> {
   let accountId: string;
   try {
@@ -855,16 +856,59 @@ export async function queueCandidateTracking(
     const id = parseAniListCandidateId(candidateId);
     if (id === null) return { status: "unsupported", message: "AniList 作品标识无效。" };
     try {
-      const media = await (await getAniListClient(accountId)).details(id);
-      if (!media) return { status: "unsupported", message: "未找到该 AniList 作品。" };
+      const chain = await (await getAniListClient(accountId)).resolveAniListSeriesChain(id);
+      const media = chain?.seasons.find(({ anilistId }) => anilistId === id);
+      if (!chain || !media) return { status: "unsupported", message: "未找到该 AniList 作品。" };
+      const repository = getWorkflowRepository();
+      const scope = { accountId, connectedStorageId: workspace.id };
+      if (selectedSeasons !== undefined) {
+        if (selectedSeasons !== "all" && (!Array.isArray(selectedSeasons) || selectedSeasons.length > 11 ||
+            selectedSeasons.some((number) => !Number.isSafeInteger(number)))) {
+          return { status: "unsupported", message: "所选季度无效。" };
+        }
+        const numbers = selectedSeasons === "all" ? chain.seasons.map(({ seasonNumber }) => seasonNumber)
+          : [...new Set(selectedSeasons)].sort((a, b) => a - b);
+        if (chain.seasons.length < 2 || !numbers.length || numbers.length > 11) {
+          return { status: "unsupported", message: "请选择 AniList 主线系列中的有效季度。" };
+        }
+        const targets: import("@media-track/workflow").PreparedTrackingTarget[] = [];
+        for (const number of numbers) {
+          const selected = chain.seasons.find(({ seasonNumber }) => seasonNumber === number);
+          if (!selected) return { status: "unsupported", message: "所选季度不在 AniList 主线系列中。" };
+          const prepared = await getAniListAcquisitionTarget(selected, accountId, chain);
+          if (!prepared.supported) return { status: "unsupported", message: prepared.reason };
+          if (prepared.mode !== "native") return { status: "unsupported", message: "所选季度有独立 TMDB 映射，请单独获取。" };
+          const legacyId = `anilist_anime_${selected.anilistId}_s1`;
+          if (await repository.getTrackedSeasonState(prepared.target.season.id, scope) ||
+              (legacyId !== prepared.target.season.id && await repository.getTrackedSeasonState(legacyId, scope))) continue;
+          targets.push(prepared.target);
+        }
+        const first = targets[0];
+        if (!first) return { status: "already_tracked", workflowRunId: null,
+          trackedSeasonId: `anilist_anime_${chain.rootAnilistId}_s${numbers[0]}` };
+        if (targets.length === 1 && first.season.metadataOrigin?.status === "NOT_YET_RELEASED") {
+          const { reserveAniListSeries } = await import("./anilist/reservation");
+          const reserved = await reserveAniListSeries(first, repository, scope);
+          return { ...reserved, workflowRunId: null, status: reserved.status === "reserved" ? "queued" : reserved.status };
+        }
+        const request = await queueSeriesInitialization({
+          title: first.title, seasons: targets.map(({ season }) => season), keyword: first.keyword, repository, ...scope,
+        });
+        return { status: request.status, workflowRunId: request.workflowRunId, trackedSeasonId: first.season.id };
+      }
       if (media.status === "NOT_YET_RELEASED" && media.format !== "MOVIE") return { status: "unsupported", message: "该动画尚未播出，请使用预定。" };
-      const compatibility = await getAniListAcquisitionTarget(media, accountId);
+      const compatibility = await getAniListAcquisitionTarget(media, accountId, chain);
       if (!compatibility.supported) return { status: "unsupported", message: compatibility.reason };
       if (compatibility.target.title.type === "movie") {
         const title = compatibility.target.title;
         if (isMovieUnreleased(title.releaseDate, new Date().toISOString(), title.anilistStatus)) return { status: "unsupported", message: "该电影尚未上映，请使用预定。" };
         const request = await queueMovieAcquisition({ title, keyword: compatibility.target.keyword, repository: getWorkflowRepository(), accountId, connectedStorageId: workspace.id });
         return { status: request.status, workflowRunId: request.workflowRunId, trackedSeasonId: compatibility.target.season.id };
+      }
+      const legacyId = `anilist_anime_${id}_s1`;
+      if (compatibility.mode === "native" && legacyId !== compatibility.target.season.id &&
+          await repository.getTrackedSeasonState(legacyId, scope)) {
+        return { status: "already_tracked", workflowRunId: null, trackedSeasonId: legacyId };
       }
       const request = await queueTrackingInitialization({
         ...compatibility.target, repository: getWorkflowRepository(),
@@ -1617,8 +1661,9 @@ export async function reserveCandidate(
   let movie: { title: MediaTitle; keyword: string } | null = null;
   if (anilistId !== null) {
     try {
-      const media = await (await getAniListClient(accountId)).details(anilistId);
-      const native = media ? prepareNativeAniListTarget(media) : null;
+      const chain = await (await getAniListClient(accountId)).resolveAniListSeriesChain(anilistId);
+      const media = chain?.seasons.find((item) => item.anilistId === anilistId);
+      const native = media && chain ? prepareAniListSeriesSeason(chain, media.seasonNumber) : null;
       if (!native?.supported) return { status: "unsupported", message: "该 AniList 条目暂不可预定。" };
       if (native.target.title.type !== "movie") {
         if (media?.status !== "NOT_YET_RELEASED") return { status: "unsupported", message: "该动画已播出，请刷新后获取。" };
@@ -1641,7 +1686,13 @@ export async function reserveCandidate(
   }
   if (animeReservation) {
     const { reserveAniListSeries } = await import("./anilist/reservation");
-    return reserveAniListSeries(animeReservation, getWorkflowRepository(), { accountId, connectedStorageId: workspace.id });
+    const scope = { accountId, connectedStorageId: workspace.id };
+    const repository = getWorkflowRepository();
+    const legacyId = `anilist_anime_${anilistId}_s1`;
+    if (legacyId !== animeReservation.season.id && await repository.getTrackedSeasonState(legacyId, scope)) {
+      return { status: "already_tracked", trackedSeasonId: legacyId };
+    }
+    return reserveAniListSeries(animeReservation, repository, scope);
   }
   const request = await reserveMovie({
     title: movie.title,
@@ -2008,13 +2059,13 @@ async function resolveQuarkCleanup(accountId: string, storageId: string) {
   };
 }
 
-export async function cleanupLibraryWork(accountId: string, storageId: string | null, titleId: string) {
+export async function cleanupLibraryWork(accountId: string, storageId: string | null, titleId: string, seasonNumber?: number) {
   if (!mayStartRun()) return { status: "busy" as const };
   const cleanup = storageId ? await resolveQuarkCleanup(accountId, storageId) : null;
   const context = cleanup ?? { scope: { accountId, connectedStorageId: storageId },
     storage: null, protectedDirectories: new Set<string>(["0"]) };
   if (!mayStartRun()) return { status: "busy" as const };
-  return whileInFlight(() => cleanupQuarkWork({ repository: getWorkflowRepository(), ...context, titleId, now: new Date() }));
+  return whileInFlight(() => cleanupQuarkWork({ repository: getWorkflowRepository(), ...context, titleId, ...(seasonNumber === undefined ? {} : { seasonNumber }), now: new Date() }));
 }
 
 async function collectDueMediaCleanup(repository: WorkflowRepository): Promise<Map<string, PatrolCleanup>> {
@@ -2226,7 +2277,7 @@ function syncOption(): { syncSeasonMetadata?: SeasonMetadataSync } {
 }
 
 function seasonMetadataSync(): SeasonMetadataSync | undefined {
-  return async ({ tmdbId, seasonNumber, anilistId, accountId }) => {
+  return async ({ tmdbId, seasonNumber, anilistId, accountId, metadataOrigin }) => {
     if (tmdbId === null) {
       if (!anilistId) throw new Error("Missing AniList metadata identity");
       const media = await (await getAniListClient(accountId)).details(anilistId);
@@ -2235,7 +2286,12 @@ function seasonMetadataSync(): SeasonMetadataSync | undefined {
       if (!native.supported) throw new Error(native.reason);
       if (native.target.title.type === "movie") return { latestAiredEpisode: 1, totalEpisodes: 1, title: native.target.title };
       if (native.target.season.latestAiredSource === "unknown") return null;
-      return { latestAiredEpisode: native.target.season.latestAiredEpisode, totalEpisodes: native.target.season.totalEpisodes, title: native.target.title };
+      const counts = { latestAiredEpisode: native.target.season.latestAiredEpisode, totalEpisodes: native.target.season.totalEpisodes };
+      if (metadataOrigin) {
+        return { ...counts, metadataOrigin: { ...metadataOrigin, title: media.title, aliases: media.aliases, year: media.year,
+          episodeCount: counts.totalEpisodes, status: media.status ?? "UNKNOWN" } };
+      }
+      return { ...counts, title: native.target.title };
     }
     if (process.env.MEDIA_TRACK_SEARCH_PROVIDER !== "tmdb") return null;
     const target = await prepareTrackingTarget({
@@ -3195,10 +3251,13 @@ export async function syncCurrentDriveLibrary(storageId?: string): Promise<impor
       categories: [{ id: creds.moviesCid, type: "movie" }, { id: creds.tvCid, type: "tv" }, { id: creds.animeCid, type: "anime" }],
       resolveTarget: async (folder, seasonNumber) => {
         if (folder.source === "anilist") {
-          if (seasonNumber !== 1) throw new Error("AniList 条目只能恢复相对季度 1。");
-          const media = await (await getAniListClient(scope.accountId)).details(folder.id!);
-          if (!media) throw new Error("AniList 作品不存在。");
-          const result = prepareNativeAniListTarget(media);
+          const chain = await (await getAniListClient(scope.accountId)).resolveAniListSeriesChain(folder.id!);
+          if (!chain) throw new Error("AniList 作品不存在。");
+          // A pre-series folder was named for the individual entry and used relative Season 01.
+          const legacy = chain.rootAnilistId !== folder.id;
+          const media = chain.seasons.find(({ anilistId }) => anilistId === folder.id);
+          if (legacy && (seasonNumber !== 1 || !media)) throw new Error("旧版 AniList 目录仅支持相对季度 1。");
+          const result = legacy ? prepareNativeAniListTarget(media!) : prepareAniListSeriesSeason(chain, seasonNumber);
           if (!result.supported) throw new Error(result.reason);
           if ((result.target.title.type === "movie") !== (folder.category === "movie")) throw new Error("AniList 目录分类与作品类型不一致。");
           return result.target;

@@ -1,5 +1,5 @@
 import {
-  estimateMediaCompletion, groupTrackedWorks, latestMediaDate, mediaCleanupSchedule, readAutoCleanupSettings, readSavedMediaFiles,
+  estimateMediaCompletion, groupTrackedWorks, isNativeAniListSeriesSeason, latestMediaDate, mediaCleanupSchedule, readAutoCleanupSettings, readSavedMediaFiles,
   seasonReleaseStatus, trackedWorkKey, workReleaseStatus,
   type TrackedSeasonState, type WorkflowRepository,
 } from "@media-track/workflow";
@@ -12,9 +12,12 @@ export function createWorkLookup(repository: WorkflowRepository, states: Tracked
     const group = groups.get(id) ?? [];
     const { accountId, connectedStorageId, title } = state;
     const files = readSavedMediaFiles(connectedStorageId ? await repository.listSavedMediaFiles(accountId, connectedStorageId, title.id) : []);
+    const completedAt = estimateMediaCompletion(group, files, now);
+    const perSeason = group.some(isNativeAniListSeriesSeason);
     return {
-      completedAt: estimateMediaCompletion(group, files, now),
       releaseStatus: workReleaseStatus(group, now),
+      completedAtForSeason: (season: TrackedSeasonState) => perSeason
+        ? estimateMediaCompletion([season], files, now) : completedAt,
       acquiredAt: (season: TrackedSeasonState) => latestMediaDate([
         season.season.acquiredAt,
         ...files.filter((file) => file.seasonNumber === season.season.seasonNumber).map((file) => file.acquiredAt),
@@ -34,7 +37,7 @@ export function createWorkLookup(repository: WorkflowRepository, states: Tracked
 
 export function createCompletionLookup(repository: WorkflowRepository, states: TrackedSeasonState[]) {
   const lookup = createWorkLookup(repository, states);
-  return async (state: TrackedSeasonState) => (await lookup(state)).completedAt;
+  return async (state: TrackedSeasonState) => (await lookup(state)).completedAtForSeason(state);
 }
 
 export async function loadCleanupSettings(repository: WorkflowRepository, accountId: string) {
@@ -46,7 +49,7 @@ export async function loadTitleSchedule(repository: WorkflowRepository, accountI
   const settings = await loadCleanupSettings(repository, accountId);
   const work = state ? await createWorkLookup(repository, states)(state) : null;
   return {
-    ...mediaCleanupSchedule(work?.completedAt ?? null, settings),
+    ...mediaCleanupSchedule(work && state ? work.completedAtForSeason(state) : null, settings),
     releaseStatus: work?.releaseStatus ?? "unknown",
     seasons: Object.fromEntries(states.map((item) => [item.season.seasonNumber, seasonReleaseStatus(item)])),
     cleanupTarget: state ? { id: state.season.id, storageId: state.connectedStorageId } : null,

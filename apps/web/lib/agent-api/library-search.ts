@@ -20,7 +20,18 @@ export async function loadLibrarySearch(repository: WorkflowRepository, accountI
     }
   }
   const acquiring = new Set(active.filter((run) => isUserVisibleWorkflowKind(run.workflowRun.kind))
-    .flatMap((run) => mediaIdentities([run])).map(mediaIdentityKey));
+    .flatMap((run) => {
+      const identities = mediaIdentities([run]);
+      if (run.title.source !== "anilist" || run.workflowRun.kind !== "type1_package_init") return identities;
+      const seasons = run.workflowRun.auditEvents.find((event) => event.type === "series_init_queued")?.data?.["seasons"];
+      if (Array.isArray(seasons)) {
+        for (const season of seasons as Array<{ metadataOrigin?: { anilistId?: number } }>) {
+          const id = season?.metadataOrigin?.anilistId;
+          if (Number.isSafeInteger(id)) identities.push({ source: "anilist", externalId: String(id) });
+        }
+      }
+      return identities;
+    }).map(mediaIdentityKey));
   const completion = createCompletionLookup(repository, states);
   return async (identity: MediaIdentity) => {
     const key = mediaIdentityKey(identity);

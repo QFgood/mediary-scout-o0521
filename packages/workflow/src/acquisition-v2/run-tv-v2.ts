@@ -79,6 +79,14 @@ export async function runTvAcquisitionV2(request: RunTvAcquisitionV2Request): Pr
     originCountries: request.title.originCountries ?? [],
   });
   const qualityGuidance = getQualityGuidance(profile, request.qualityPreference);
+  const native = request.title.source === "anilist";
+  const entries = native ? request.seasons.filter((season) => season.metadataOrigin) : [];
+  const entry = entries.length === 1 && request.seasons.length === 1 ? entries[0]!.metadataOrigin : undefined;
+  const nativeHints = entries.length
+    ? "\nAniList 主线季度（各季使用条目内相对集号，勿混用跨季总集号）：\n" + entries.map(({ seasonNumber, metadataOrigin }) =>
+      `第 ${seasonNumber} 季 AniList ${metadataOrigin!.anilistId}：${metadataOrigin!.title}${metadataOrigin!.year ? ` (${metadataOrigin!.year})` : ""}；别名：${metadataOrigin!.aliases.join(" / ")}`).join("\n") +
+      "\n完整条目标题能唯一匹配该季时，可采用该条目的相对集号，即使资源名没有显式 Sxx；不确定归属则勿转存。"
+    : native ? `\n目标是独立 AniList 条目（${request.title.anilistId}）。S01 表示该条目内相对集号；勿混用续作或跨季总集号。` : "";
   const v2 = await runAcquisitionV2Workflow({
     provider: request.resourceProvider,
     executor: request.storage,
@@ -91,14 +99,15 @@ export async function runTvAcquisitionV2(request: RunTvAcquisitionV2Request): Pr
       tmdbId: request.title.tmdbId,
       ...(request.title.anilistId === undefined ? {} : { anilistId: request.title.anilistId }),
     },
+    ...(entries.length ? { searchTitle: { name: entry?.title ?? request.title.title,
+      aliases: entry?.aliases ?? request.title.aliases, year: entry?.year ?? null } } : {}),
     categoryParentId: request.categoryParentId,
     seasons: request.seasons.map((season) => ({
       seasonNumber: season.seasonNumber,
       latestAiredEpisode: season.latestAiredEpisode,
     })),
     qualityPreference: request.seasons[0]!.qualityPreference,
-    searchHints: getSearchRecipe(profile) + (request.title.source === "anilist" ?
-      `\n目标是 AniList 独立动画条目（ID ${request.title.anilistId}）：${request.title.title}。保留完整标题里的续作/篇章信息；内部 S01 仅代表此条目的相对集号分组，不代表整个系列第一季。仅匹配本条目范围内的相对集号，不把同系列其他季或连续总集号自动映射进来。资源仅有连续总集号且对应关系不明时不要转存。` : ""),
+    searchHints: getSearchRecipe(profile) + nativeHints,
     searchProfile: profile,
     ...(qualityGuidance === "" ? {} : { qualityGuidance }),
     ...(request.priorObtained === undefined ? {} : { priorObtained: request.priorObtained }),

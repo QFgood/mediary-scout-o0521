@@ -1104,7 +1104,8 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       }
 
       if (cleanup) {
-        await client.query(`DELETE FROM media_saved_files WHERE account_id = $1 AND storage_id = $2 AND title_key = $3`, [workScope.accountId, storageValue, workScope.titleKey]);
+        await client.query(`DELETE FROM media_saved_files WHERE account_id = $1 AND storage_id = $2 AND title_key = $3
+          AND ($4::integer IS NULL OR season_number = $4)`, [workScope.accountId, storageValue, workScope.titleKey, seasonNumber ?? null]);
         for (const identity of cleanup.lastSavedAt ? mediaIdentities(states) : []) {
           await client.query(`INSERT INTO media_save_history (account_id, source, external_id, last_saved_at, cleaned_at, title, media_type, completion_verified)
         VALUES ($1, $2, $3, $4, $5, $6, $7, 1) ON CONFLICT (account_id, source, external_id) DO UPDATE SET

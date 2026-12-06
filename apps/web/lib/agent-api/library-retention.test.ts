@@ -349,3 +349,52 @@ describe("Quark retention directory cleanup", () => {
     }
   });
 });
+
+describe("linked AniList season retention", () => {
+  it.each(["manual", "automatic"])("preserves sibling season files and tracking with %s cleanup", async (mode) => {
+    const repository = createSqliteWorkflowRepository({ path: ":memory:" });
+    try {
+      const root = work(128712, { obtained: true, owned: true });
+      root.title = { ...root.title, type: "anime", tmdbId: null, anilistId: 128712, source: "anilist", anilistStatus: "FINISHED" };
+      const configure = (snapshot: PersistWorkflowRunSnapshotInput, number: number, aniListId: number, when: string) => {
+        const key = `linked-s${number}`, file = `owned-${number}`, dir = `dir-${number}`;
+        return { ...snapshot, season: { ...snapshot.season, id: key, seasonNumber: number, totalEpisodes: 1, latestAiredEpisode: 1,
+          storageDirectoryId: dir, metadataOrigin: { source: "anilist" as const, anilistId: aniListId, title: key, aliases: [], episodeCount: 1,
+            evidenceUrl: `https://anilist.co/anime/${aniListId}`, status: "FINISHED" } },
+          episodes: [{ ...snapshot.episodes[0]!, trackedSeasonId: key, episodeCode: `S0${number}E01`, obtained: true, obtainedAt: when, verifiedFileIds: [file] }],
+          workflowRun: { ...snapshot.workflowRun, id: `run-${number}`, trackedSeasonId: key, startedAt: when, finishedAt: when },
+          resourceSnapshots: [{ ...snapshot.resourceSnapshots[0]!, id: `snap-${number}`,
+            candidates: [{ ...snapshot.resourceSnapshots[0]!.candidates[0]!, id: `candidate-${number}`, snapshotId: `snap-${number}` }] }],
+          transferAttempts: [{ ...snapshot.transferAttempts[0]!, id: `transfer-${number}`, workflowRunId: `run-${number}`, candidateId: `candidate-${number}`,
+            materializedFileIds: [file], savedQuarkFiles: [{ fileId: file, directoryId: dir, acquiredAt: when }] }],
+        };
+      };
+      await repository.saveWorkflowRunSnapshot(configure(root, 1, 128712, saved));
+      await repository.saveWorkflowRunSnapshot(configure(root, 2, 152677, "2026-12-01T00:00:00.000Z"));
+      const directories = new Set(["title-root", "dir-1", "dir-2"]);
+      const owned = new Set(["owned-1", "owned-2"]);
+      const storage = {
+        getDirectoryLocation: vi.fn(async (dir: string) => dir === "title-root"
+          ? { name: "探偵 (2021) {anilist-128712}", parentId: "Anime" } : { name: `Season 0${dir.at(-1)}`, parentId: "title-root" }),
+        listTree: vi.fn<StorageExecutor["listTree"]>(async ({ directoryId }) => {
+          const id = `owned-${directoryId.at(-1)}`;
+          return owned.has(id) ? [{ providerFileId: id, path: "episode.mkv", sizeBytes: 1 }] : [];
+        }),
+        deleteFiles: vi.fn<StorageExecutor["deleteFiles"]>(async ({ fileIds }) => ({ deleted: fileIds.filter((id) => owned.delete(id)) })),
+        removeDirectory: vi.fn(async (id: string) => ({ removed: id !== "title-root" && directories.delete(id) })),
+      };
+      const context = { storage, repository, scope, now: due, protectedDirectories: new Set(["Anime"]) };
+      if (mode === "manual") {
+        expect(await cleanupQuarkWork({ ...context, titleId: root.title.id, seasonNumber: 1 })).toMatchObject({ status: "cleaned", removedSeasons: 1 });
+      } else {
+        expect(await cleanupSavedQuarkMedia({ ...context, days: 30 })).toEqual([`${root.title.title} 第 1 季`]);
+      }
+      expect(owned).toEqual(new Set(["owned-2"]));
+      expect(directories).toEqual(new Set(["title-root", "dir-2"]));
+      expect(storage.removeDirectory.mock.calls.map(([id]) => id)).toEqual(["dir-1", "title-root"]);
+      expect((await repository.listTrackedSeasonStates(scope)).map(({ season }) => season.seasonNumber)).toEqual([2]);
+      expect((await repository.listSavedMediaFiles(scope.accountId, scope.connectedStorageId, root.title.id)).map(({ fileId }) => fileId)).toEqual(["owned-2"]);
+      expect(await repository.listMediaSaveHistory(scope.accountId)).toMatchObject([{ source: "anilist", externalId: "128712", lastSavedAt: saved }]);
+    } finally { repository.close(); }
+  });
+});

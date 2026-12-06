@@ -6,7 +6,13 @@ import { getAniListAcquisitionTarget } from "./task";
 import type { AniListMetadata } from "./mapper";
 
 const mocks = vi.hoisted(() => ({ details: vi.fn() }));
-vi.mock("./server-client", () => ({ getAniListClient: async () => ({ details: mocks.details }) }));
+vi.mock("./server-client", () => ({ getAniListClient: async () => ({
+  details: mocks.details,
+  resolveAniListSeriesChain: async (id: number) => {
+    const media = await mocks.details(id) as AniListMetadata | null;
+    return media ? { rootAnilistId: id, rootTitle: media.title, rootYear: media.year, seasons: [{ ...media, seasonNumber: 1 }] } : null;
+  },
+}) }));
 const movie: AniListMetadata = { source: "anilist", anilistId: 900, title: "薬屋のひとりごと 亡妃の秘宝", originalTitle: "薬屋のひとりごと 亡妃の秘宝", aliases: [], mediaType: "movie", year: 2027, releaseDate: null, format: "MOVIE", status: "NOT_YET_RELEASED", posterUrl: null, overview: "", episodeCount: null };
 let runtime: typeof import("../workflow-runtime");
 beforeEach(async () => {

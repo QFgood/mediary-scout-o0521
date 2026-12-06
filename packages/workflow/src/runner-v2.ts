@@ -388,6 +388,8 @@ export async function runSeriesInitializationV2AndPersist(
       totalEpisodes: season.totalEpisodes,
       latestAiredEpisode: season.latestAiredEpisode,
       qualityPreference: quality,
+      ...(season.metadataOrigin ? { metadataOrigin: season.metadataOrigin } : {}),
+      ...(season.latestAiredSource === "unknown" ? { latestAiredSource: "unknown" as const } : {}),
     })),
     categoryParentId: input.categoryParentId,
     resourceProvider: input.resourceProvider,

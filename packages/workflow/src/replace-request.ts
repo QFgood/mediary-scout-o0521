@@ -589,10 +589,14 @@ async function syncedSeasons(
     let entry = { season: state.season, episodes: state.episodes };
     if (sync) {
       try {
-        const meta = await sync({ tmdbId, seasonNumber: state.season.seasonNumber, ...(anilistId === undefined ? {} : { anilistId, accountId: state.accountId }) });
+        const metadataOrigin = tmdbId === null ? state.season.metadataOrigin : undefined;
+        const entryId = metadataOrigin?.anilistId ?? anilistId;
+        const meta = await sync({ tmdbId, seasonNumber: state.season.seasonNumber,
+          ...(entryId === undefined ? {} : { anilistId: entryId, accountId: state.accountId }),
+          ...(metadataOrigin ? { metadataOrigin } : {}) });
         if (meta) {
           const synced = syncSeasonAgainstMetadata({ ...entry, latestAiredEpisode: meta.latestAiredEpisode, totalEpisodes: meta.totalEpisodes });
-          entry = { season: state.title.source === "anilist" ? { ...synced.season, latestAiredSource: "metadata" } : synced.season, episodes: synced.episodes };
+          entry = { season: state.title.source === "anilist" ? { ...synced.season, latestAiredSource: "metadata", ...(meta.metadataOrigin ? { metadataOrigin: meta.metadataOrigin } : {}) } : synced.season, episodes: synced.episodes };
         }
       } catch {
         // Metadata sync is best-effort; fall back to stored counts.

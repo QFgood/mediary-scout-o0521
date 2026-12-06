@@ -14,7 +14,10 @@ import { AcquireProgressBadge } from "../../../../components/acquire-progress-ba
 import { AcquiringPoller } from "../../../../components/acquiring-poller";
 import { UntrackButton } from "../../../../components/untrack-button";
 import { getAniListClient } from "../../../../lib/anilist/server-client";
-import { prepareNativeAniListTarget } from "../../../../lib/anilist/native-target";
+import { isAniListSeriesFormat } from "../../../../lib/anilist/mapper";
+import { findAniListSeason } from "../../../../lib/anilist/series-view";
+import { AniListSeasonPicker } from "../../../../components/anilist-season-picker";
+import { prepareAniListSeriesSeason } from "../../../../lib/anilist/native-target";
 import { isDemoMode } from "../../../../lib/demo-mode";
 import { getWorkflowRepository, resolveGlobalWorkspace } from "../../../../lib/workflow-runtime";
 
@@ -42,26 +45,39 @@ async function AniListDetail({ params, searchParams }: {
   const back = `${workspace.basePath}?tab=${from}${from === "search" ? "&source=anilist" : ""}`;
   const repository = getWorkflowRepository();
   const scope = { accountId: workspace.accountId, connectedStorageId: workspace.connectedStorageId };
-  const seasonId = `anilist_anime_${id}_s1`;
   const valid = Number.isSafeInteger(id) && id > 0 && id <= 2_147_483_647;
-  const tracked = valid ? await repository.getTrackedSeasonState(seasonId, scope) ?? await repository.getTrackedSeasonState(`anilist_anime_${id}_movie`, scope) : null;
+  const states = valid ? await repository.listTrackedSeasonStates(scope) : [];
+  let tracked = findAniListSeason(states, id);
   let target = tracked ? { title: tracked.title, season: tracked.season } : null;
   let unavailable = "未找到该 AniList 动画条目。";
-  if (!target && valid) {
+  let format: string | null = null;
+  if (valid) {
     try {
-      const media = await (await getAniListClient(workspace.accountId)).details(id);
-      if (media) {
-        const prepared = prepareNativeAniListTarget(media);
-        if (prepared.supported) target = prepared.target;
-        else unavailable = prepared.reason;
+      const chain = await (await getAniListClient(workspace.accountId)).resolveAniListSeriesChain(id);
+      const media = chain?.seasons.find(({ anilistId }) => anilistId === id);
+      if (chain && media) {
+        format = media.format ?? null;
+        const prepared = prepareAniListSeriesSeason(chain, media.seasonNumber);
+        if (prepared.supported) {
+          tracked ??= states.find((state) => state.title.id === prepared.target.title.id);
+          target ??= prepared.target;
+        } else unavailable = prepared.reason;
       }
     } catch { unavailable = "AniList 元数据暂时不可用，请稍后重试。"; }
   }
-  const active = valid ? (await repository.listActiveWorkflowRuns(scope)).find((run) => run.title.id === `anilist_anime_${id}`) : null;
-  const status = tracked ? await getTrackedSeasonStatusView({ repository, trackedSeasonId: tracked.season.id, scope }) : null;
+  const group = tracked ? states.filter((state) =>
+    state.title.id === tracked!.title.id && state.connectedStorageId === tracked!.connectedStorageId)
+    .sort((a, b) => a.season.seasonNumber - b.season.seasonNumber) : [];
+  const active = target ? (await repository.listActiveWorkflowRuns(scope)).find((run) => run.title.id === target?.title.id) : null;
   const movie = target?.title.type === "movie";
-  const unreleased = target?.title.anilistStatus === "NOT_YET_RELEASED" || movie && isMovieUnreleased(target?.title.releaseDate, new Date().toISOString(), target?.title.anilistStatus);
+  const unreleased = (target?.season.metadataOrigin?.status ?? target?.title.anilistStatus) === "NOT_YET_RELEASED" ||
+    movie && isMovieUnreleased(target?.title.releaseDate, new Date().toISOString(), target?.title.anilistStatus);
+  const statusViews = await Promise.all(group.map((state) =>
+    getTrackedSeasonStatusView({ repository, trackedSeasonId: state.season.id, scope })));
   const schedule = await loadTitleSchedule(repository, workspace.accountId, tracked ? [tracked] : []);
+  const seasonSchedules = group.length > 1
+    ? await Promise.all(group.map((state) => loadTitleSchedule(repository, workspace.accountId, [state])))
+    : [];
   const poster = mediaPosterUrl(target?.title.posterPath);
   return (
     <div className="app-shell">
@@ -78,27 +94,39 @@ async function AniListDetail({ params, searchParams }: {
             <div className="hub-title-block">
               <h1>{target.title.title}</h1>
               <p className="hub-attributes">AniList · {target.title.year || "年份未定"} · {movie ? "电影" : (target.season.totalEpisodes ? `共 ${target.season.totalEpisodes} 集` : "集数未定")}</p>
-              <p className="panel-note">{movie ? "未上映电影支持预定，上映后由巡检自动尝试获取。" : "按该独立动画条目的相对集号获取与追更。"}</p>
+              <p className="panel-note">{movie ? "未上映电影支持预定，上映后由巡检自动尝试获取。" : "按各 AniList 条目的相对集号获取与追更。"}</p>
               <div className="hub-actions">
-                {active ? <AcquireProgressBadge tmdbId={null} anilistId={id} storageId={workspace.activeStorageId} />
+                {active ? <AcquireProgressBadge tmdbId={null} anilistId={target.title.anilistId} storageId={workspace.activeStorageId} />
+                  : !isDemoMode() && isAniListSeriesFormat(format) ? <AniListSeasonPicker anilistId={id} storageId={workspace.activeStorageId} reserve={unreleased} />
                   : !isDemoMode() && unreleased && !tracked?.episodes.some((e) => e.obtained) ? <RequestTrackButton candidateId={`anilist_anime_${id}`} anilistId={id} storageId={workspace.activeStorageId} actionState={tracked ? "reserved" : "can_reserve"} label={tracked ? "已预定" : "预定"} />
                   : !isDemoMode() && (!tracked || !tracked.episodes.length) ? <RequestTrackButton candidateId={`anilist_anime_${id}`} anilistId={id} storageId={workspace.activeStorageId} /> : null}
-                {tracked && !isDemoMode() ? <UntrackButton tmdbId={null} anilistId={id} mediaKind={movie ? "movie" : "tv"} storageId={workspace.activeStorageId} basePath={workspace.basePath} /> : null}
+                {tracked && !isDemoMode() ? <UntrackButton tmdbId={null} anilistId={tracked.title.anilistId} mediaKind={movie ? "movie" : "tv"} storageId={workspace.activeStorageId} basePath={workspace.basePath} /> : null}
                 <a href={`https://anilist.co/anime/${id}`} target="_blank" rel="noreferrer">AniList 资料</a>
               </div>
             </div>
           </header>
           {target.title.overview ? <p className="hub-synopsis">{target.title.overview}</p> : null}
-          <p>{movie ? status?.obtainedCount ? "已入库" : unreleased ? tracked ? "尚未上映 · 已预定" : "尚未上映 · 可预定" : "尚未入库" : `已获取 ${status?.obtainedCount ?? 0} 集 · ${target.season.latestAiredSource === "unknown" ? "播出进度暂未确认，等待元数据更新" : `已播出 ${target.season.latestAiredEpisode} / ${target.season.totalEpisodes} 集`}`}</p>
+          {movie && <p>{statusViews[0]?.obtainedCount ? "已入库" : unreleased ? tracked ? "尚未上映 · 已预定" : "尚未上映 · 可预定" : "尚未入库"}</p>}
           {tracked && <span className="hub-badge tone-indigo">{releaseStatusLabels[schedule.releaseStatus]}</span>}
-          <MediaCleanupInfo schedule={schedule} />
-          {schedule.cleanupTarget && !isDemoMode() && <ManualCleanupButton target={schedule.cleanupTarget} basePath={workspace.basePath} />}
-          {status && !movie ? <div className="episode-grid hub-episode-grid" aria-label="条目集数状态">{status.episodes.map((episode) => (
-            <div key={episode.episodeCode} className={`episode-cell ${episode.displayState.replaceAll("_", "-")}`}
-              title={`${episode.episodeCode} · ${LABELS[episode.displayState]}`}>
-              <strong>{episode.episodeCode.replace(/^S01/, "")}</strong><span>{LABELS[episode.displayState]}</span>
-            </div>
-          ))}</div> : null}
+          {group.length < 2 && <><MediaCleanupInfo schedule={schedule} />
+            {schedule.cleanupTarget && !isDemoMode() && <ManualCleanupButton target={schedule.cleanupTarget} basePath={workspace.basePath} />}</>}
+          {!movie && group.map((state, index) => {
+            const status = statusViews[index];
+            return <section key={state.season.id}>
+              <h2>第 {state.season.seasonNumber} 季</h2>
+              <p>已获取 {status?.obtainedCount ?? 0} / {state.season.totalEpisodes} 集</p>
+              {status && <div className="episode-grid hub-episode-grid" aria-label="条目集数状态">{status.episodes.map((episode) => (
+                <div key={episode.episodeCode} className={`episode-cell ${episode.displayState.replaceAll("_", "-")}`}
+                  title={`${episode.episodeCode} · ${LABELS[episode.displayState]}`}>
+                  <strong>{episode.episodeCode.replace(/^S\d+/, "")}</strong><span>{LABELS[episode.displayState]}</span>
+                </div>
+              ))}</div>}
+              {seasonSchedules[index] && <MediaCleanupInfo schedule={seasonSchedules[index]} />}
+              {group.length >= 2 && !isDemoMode() &&
+                <ManualCleanupButton target={{ id: state.season.id, storageId: state.connectedStorageId }} basePath={workspace.basePath} seasonNumber={state.season.seasonNumber} />}
+            </section>;
+          })}
+
         </section> : <div className="quiet-state"><strong>{unavailable}</strong><Link href={back}>返回搜索</Link></div>}
         <GitHubNameplate />
       </main>

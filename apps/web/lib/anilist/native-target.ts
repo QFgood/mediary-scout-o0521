@@ -1,4 +1,5 @@
 import { movieAnchorSeason, type PreparedTrackingTarget } from "@media-track/workflow";
+import type { AniListSeriesChain } from "./client";
 import type { AniListMetadata } from "./mapper";
 
 export type NativeAniListTarget =
@@ -49,5 +50,25 @@ export function prepareNativeAniListTarget(media: AniListMetadata, now = Date.no
       storageDirectoryId: "", totalEpisodes: count, latestAiredEpisode: latest, latestAiredSource: knownSchedule ? "metadata" : "unknown",
     },
     keyword: media.title.trim(),
+  } };
+}
+
+/** The catalog entry supplies episode metadata; the root supplies library identity. */
+export function prepareAniListSeriesSeason(chain: AniListSeriesChain, seasonNumber: number): NativeAniListTarget {
+  const media = chain.seasons.find((season) => season.seasonNumber === seasonNumber);
+  if (!media) return { supported: false, reason: "所选季度不在 AniList 主线系列中。" };
+  const result = prepareNativeAniListTarget(media);
+  if (!result.supported || chain.seasons.length === 1) return result;
+  const root = chain.seasons[0]!;
+  const id = `anilist_anime_${chain.rootAnilistId}`;
+  return { supported: true, target: {
+    title: { ...result.target.title, id, anilistId: chain.rootAnilistId, title: root.title,
+      originalTitle: root.originalTitle, aliases: root.aliases, year: root.year ?? 0,
+      anilistStatus: root.status ?? "UNKNOWN", posterPath: root.posterUrl, overview: root.overview },
+    season: { ...result.target.season, id: `${id}_s${seasonNumber}`, mediaTitleId: id, seasonNumber,
+      metadataOrigin: { source: "anilist", anilistId: media.anilistId, title: media.title, aliases: media.aliases, year: media.year,
+        episodeCount: result.target.season.totalEpisodes, status: media.status ?? "UNKNOWN",
+        evidenceUrl: `https://anilist.co/anime/${media.anilistId}` } },
+    keyword: result.target.keyword,
   } };
 }

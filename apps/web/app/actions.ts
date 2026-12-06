@@ -186,6 +186,7 @@ export async function requestTrackingAction(input?: {
   currentState?: "can_request" | "already_tracked" | "active_workflow" | "can_reserve" | "reserved";
   /** Tree model: the active workspace drive — acquisition lands HERE, not the primary. */
   storageId?: string;
+  seasons?: number[] | "all";
 }): Promise<RequestTrackingActionResult> {
   assertNotDemo();
   if (input?.currentState === "already_tracked") {
@@ -230,7 +231,7 @@ export async function requestTrackingAction(input?: {
     if (preflight) {
       return preflight;
     }
-    const request = await queueCandidateTracking(input.candidateId, input.storageId);
+    const request = await queueCandidateTracking(input.candidateId, input.storageId, undefined, input.seasons);
     if (request.status === "already_tracked") {
       return {
         status: "already_tracked",

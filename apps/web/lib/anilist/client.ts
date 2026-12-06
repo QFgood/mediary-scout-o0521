@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { AniListCache } from "./cache";
-import { mapAniListMedia, type AniListMetadata } from "./mapper";
+import { isAniListSeriesFormat, mapAniListMedia, type AniListMetadata } from "./mapper";
 import { DEFAULT_ANILIST_API_URL, normalizeAniListApiUrl } from "./config";
 
 const MINUTE = 60_000;
@@ -8,6 +8,13 @@ const FIELDS = `id type isAdult countryOfOrigin title { native romaji english } 
   description coverImage { large } startDate { year month day } seasonYear season episodes format status popularity
   nextAiringEpisode { episode airingAt }`;
 const envelope = z.object({ data: z.unknown().optional(), errors: z.array(z.unknown()).optional() });
+export interface AniListSeriesChain {
+  rootAnilistId: number;
+  rootTitle: string;
+  rootYear: number | null;
+  seasons: Array<AniListMetadata & { seasonNumber: number }>;
+}
+
 export type AnimeFeed = "season" | "trending" | "upcoming";
 
 export function currentAnimeSeason(now: Date): { season: string; seasonYear: number } {
@@ -60,12 +67,63 @@ export class AniListClient {
     if (!Number.isSafeInteger(id) || id <= 0) throw new Error("AniList ID 无效。");
     return this.cache.load(`details:${id}`, 60 * MINUTE, async () => {
       const data = z.object({ Media: z.unknown().nullable() }).parse(await this.request(
-        `query ($id: Int!) { Media(id: $id, type: ANIME, isAdult: false) { ${FIELDS} airingSchedule(notYetAired: false, perPage: 50) { nodes { episode airingAt } } } }`, { id },
+        `query ($id: Int!) { Media(id: $id, type: ANIME, isAdult: false) { ${FIELDS} relations { edges { relationType node { id format status episodes title { native romaji english } startDate { year } seasonYear } } } airingSchedule(notYetAired: false, perPage: 50) { nodes { episode airingAt } } } }`, { id },
       ));
       if (data.Media === null) return null;
       const media = mapAniListMedia(data.Media);
       if (!media || media.anilistId !== id) throw new Error("AniList 作品元数据无效或不受支持。");
       return media;
+    });
+  }
+
+  async resolveAniListSeriesChain(id: number): Promise<AniListSeriesChain | null> {
+    return this.cache.load(`series:${id}`, 60 * MINUTE, async () => {
+      const seed = await this.details(id);
+      if (!seed) return null;
+      const chain = [seed];
+      if (isAniListSeriesFormat(seed.format)) {
+        const visited = new Set([id]);
+        let remaining = 10;
+        let cyclic = false;
+        for (const direction of ["PREQUEL", "SEQUEL"] as const) {
+          let current = seed;
+          while (remaining > 0) {
+            const links = current.relations?.filter((edge) => edge.type === direction) ?? [];
+            // An ambiguous fork has no verified linear continuation.
+            if (new Set(links.map(({ id }) => id)).size > 1) break;
+            const next = links.find((edge) => !visited.has(edge.id));
+            if (!next) {
+              const adjacent = direction === "SEQUEL" ? chain[chain.indexOf(current) + 1] : undefined;
+              cyclic ||= links.some((edge) => edge.id !== adjacent?.anilistId && visited.has(edge.id));
+              break;
+            }
+            remaining--;
+            visited.add(next.id);
+            const media = await this.details(next.id);
+            if (!media || !isAniListSeriesFormat(media.format)) break;
+            const reverse = direction === "PREQUEL" ? "SEQUEL" : "PREQUEL";
+            const reverseLinks = media.relations?.filter((edge) => edge.type === reverse) ?? [];
+            if (reverseLinks.length > 0 && reverseLinks.some((edge) => edge.id !== current.anilistId)) break;
+            if (direction === "PREQUEL") chain.unshift(media);
+            else chain.push(media);
+            current = media;
+          }
+        }
+        if (remaining === 0) {
+          const boundary = [
+            ...(chain[0]!.relations?.filter((edge) => edge.type === "PREQUEL") ?? []),
+            ...(chain.at(-1)?.relations?.filter((edge) => edge.type === "SEQUEL") ?? []),
+          ];
+          if (boundary.some((edge) => !visited.has(edge.id))) {
+            throw new Error("AniList 主线季链超过可安全解析的范围。");
+          }
+          cyclic ||= boundary.some((edge) => chain.some((item) => item.anilistId === edge.id));
+        }
+        if (cyclic) chain.sort((a, b) => (a.year ?? Infinity) - (b.year ?? Infinity) || a.anilistId - b.anilistId);
+      }
+      const root = chain[0]!;
+      return { rootAnilistId: root.anilistId, rootTitle: root.title, rootYear: root.year,
+        seasons: chain.map((season, index) => ({ ...season, seasonNumber: index + 1 })) };
     });
   }
 

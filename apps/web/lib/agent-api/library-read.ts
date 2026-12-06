@@ -30,7 +30,7 @@ export async function readLibrary(request: NextRequest, id?: string) {
     const items = await Promise.all(selected.map(async (state) => {
       const work = await lookup(state);
       return {
-        ...mediaCleanupSchedule(work.completedAt, settings, now),
+        ...mediaCleanupSchedule(work.completedAtForSeason(state), settings, now),
         releaseStatus: work.releaseStatus,
         seasonReleaseStatus: seasonReleaseStatus(state, now),
         canManualCleanup: true,

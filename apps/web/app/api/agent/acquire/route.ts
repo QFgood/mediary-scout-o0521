@@ -31,6 +31,9 @@ export async function POST(request: NextRequest) {
     (body.storageId != null && typeof body.storageId !== "string") ||
     (body.reserve != null && typeof body.reserve !== "boolean") ||
     (body.anilistId != null && (body.tmdbId != null || body.query?.trim() || body.season != null || body.type != null)) ||
+    (body.seasons !== undefined && (body.anilistId == null || body.reserve === true ||
+      (body.seasons !== "all" && (!Array.isArray(body.seasons) || body.seasons.length < 1 || body.seasons.length > 11 ||
+        body.seasons.some((season) => !Number.isSafeInteger(season) || season < 1 || season > 11))))) ||
     (body.reserve && body.anilistId == null) ||
     (!body.query?.trim() && body.tmdbId == null && body.anilistId == null)) {
     return NextResponse.json({ error: "请提供有效的 query、tmdbId 或 anilistId；AniList 作品需单独指定" }, { status: 400 });

@@ -18,11 +18,23 @@ export const anilistMediaSchema = z.object({
   status: z.string().nullable(),
   popularity: z.number().nonnegative().nullable(),
   nextAiringEpisode: z.object({ episode: z.number().int().positive(), airingAt: z.number().int() }).nullable().optional(),
+  relations: z.object({ edges: z.array(z.unknown()) }).nullable().optional(),
   airingSchedule: z.object({ nodes: z.array(z.object({ episode: z.number().int().positive(), airingAt: z.number().int() })) }).nullable().optional(),
 });
 
 export type AniListMedia = z.infer<typeof anilistMediaSchema>;
-export type AniListMetadata = UnifiedMedia & { source: "anilist"; anilistId: number };
+export type AniListMetadata = UnifiedMedia & {
+  source: "anilist"; anilistId: number;
+  relations?: Array<{ id: number; type: "PREQUEL" | "SEQUEL" }>;
+};
+
+export const isAniListSeriesFormat = (format: string | null | undefined) =>
+  format === "TV" || format === "TV_SHORT" || format === "ONA";
+
+const seriesEdge = z.object({
+  relationType: z.enum(["PREQUEL", "SEQUEL"]),
+  node: z.object({ id: z.number().int().positive(), format: z.string().nullable() }),
+});
 
 /** Render as React text only; never pass the remote description to innerHTML. */
 export function plainDescription(value: string | null): string {
@@ -51,6 +63,11 @@ export function mapAniListMedia(raw: unknown): AniListMetadata | null {
     posterUrl: poster?.startsWith("https://") ? poster : null,
     overview: plainDescription(media.description),
     episodeCount: media.episodes, format: media.format, status: media.status,
+    ...(media.relations ? { relations: media.relations.edges.flatMap((edge) => {
+      const parsed = seriesEdge.safeParse(edge);
+      return parsed.success && isAniListSeriesFormat(parsed.data.node.format)
+        ? [{ id: parsed.data.node.id, type: parsed.data.relationType }] : [];
+    }) } : {}),
     broadcastSeason: media.season, popularity: media.popularity,
     ...(media.nextAiringEpisode === undefined ? {} : { nextAiringEpisode: media.nextAiringEpisode }),
     ...(media.airingSchedule ? { airingEpisodes: media.airingSchedule.nodes } : {}),
