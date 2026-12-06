@@ -1041,7 +1041,7 @@ describe("runScheduledType3Monitoring — agent memory reaches the engine", () =
     const inner = noCoverageModel();
     const model = new MockLanguageModelV3({
       doGenerate: async (options) => {
-        systems.push(JSON.stringify(options.prompt.find((m) => m.role === "system") ?? ""));
+        systems.push(JSON.stringify(options.prompt.find((m) => m.role === "user") ?? ""));
         return inner.doGenerate(options);
       },
     });
@@ -1257,7 +1257,7 @@ describe("runScheduledType3Monitoring — user requests", () => {
         doGenerate: async (options) => {
           i += 1;
           if (i === 1) {
-            system = JSON.stringify(options.prompt.find((m) => m.role === "system") ?? "");
+            system = JSON.stringify(options.prompt.find((m) => m.role === "user") ?? "");
             return {
               content: [{ type: "tool-call" as const, toolCallId: "c1", toolName: "deleteFiles", input: JSON.stringify({ directory: "season", season: 1, fileIds: ["present_S01E01_0"] }) }],
               finishReason: { unified: "tool-calls" as const, raw: "tool-calls" as const },
@@ -1304,7 +1304,7 @@ describe("runScheduledType3Monitoring — user requests", () => {
       doGenerate: async (options) => {
         i += 1;
         if (i === 1) {
-          system = JSON.stringify(options.prompt.find((m) => m.role === "system") ?? "");
+          system = JSON.stringify(options.prompt.find((m) => m.role === "user") ?? "");
           return {
             content: [{ type: "tool-call" as const, toolCallId: "c1", toolName: "deleteFiles", input: JSON.stringify({ directory: "season", season: 1, fileIds: ["present_S01E01_0"] }) }],
             finishReason: { unified: "tool-calls" as const, raw: "tool-calls" as const },
@@ -1480,7 +1480,10 @@ describe("runScheduledType3Monitoring — transient retry & failure logging", ()
 
     let attempts = 0;
     const model = new MockLanguageModelV3({
-      doGenerate: async () => {
+      doGenerate: async ({ prompt }) => {
+        if (JSON.stringify(prompt[0]).includes("reviewing an acquisition run")) {
+          return { content: [{ type: "text", text: "reflection" }], finishReason: { unified: "stop", raw: "stop" }, usage: USAGE, warnings: [] };
+        }
         attempts += 1;
         const err = Object.assign(new Error("Upstream error from Nvidia: Service temporarily overloaded"), {
           statusCode: 503,

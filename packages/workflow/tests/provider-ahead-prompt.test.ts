@@ -12,7 +12,7 @@ describe("coverage honesty — trust a full pack's beyond-aired episodes (#4 pro
     const p = buildTvAnimeSystemPrompt({});
     // NEW #4 clause — distinctive phrases absent from the prior prompt:
     expect(p).toContain("ahead of TMDB"); // a full pack can be ahead of TMDB's aired count
-    expect(p).toMatch(/markObtained them too[\s\S]{0,80}provider-ahead/i); // mark them → recorded provider-ahead
+    expect(p).toMatch(/markObtained them too as provider-ahead/i); // mark them → recorded provider-ahead
     // must MOVE the extra episodes into the season dir, or discardStaging wipes them (Copilot #23):
     expect(p).toMatch(/moveToSeason[^.]{0,140}discardStaging|discardStaging[^.]{0,140}moveToSeason/i);
     // hard-safety wording specific to this clause (not a generic 'inspect' elsewhere):

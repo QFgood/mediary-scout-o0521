@@ -322,7 +322,7 @@ describe("runAcquisitionV2Workflow — user request (replace_request run)", () =
       doGenerate: async (options) => {
         seen.calls += 1;
         if (seen.calls === 1) {
-          seen.system = JSON.stringify(options.prompt.find((m) => m.role === "system") ?? "");
+          seen.system = JSON.stringify(options.prompt.find((m) => m.role === "user") ?? "");
           seen.tools = (options.tools ?? []).map((t) => t.name);
           return tool("rejectCurrentSource", { rejections: [{ episode: "S01E13", fileIds: ["old13"] }], reason: "发蓝" });
         }

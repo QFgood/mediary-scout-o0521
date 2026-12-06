@@ -120,7 +120,7 @@ function sourceHealthWarning(health: MergedSourceHealth | undefined): string | u
 
 /** Rows viewResourceSnapshot renders before it truncates. Shared with the presenter
  *  so the legend is gated on exactly the rows that make it into the document. */
-const RAW_SNAPSHOT_ROW_LIMIT = 120;
+const RAW_SNAPSHOT_ROW_LIMIT = 60;
 
 /** Below this many rows a majority of ⚠ can still point at something (2 of 3 is a
  *  real signal); from here on a majority means the judge could not tell. */
@@ -130,48 +130,42 @@ const JEV_FLAG_NOISE_MIN_ROWS = 10;
 const JEV_FLAGS_SUPPRESSED_NOTE =
   "系统的片名预筛对这批候选里的大多数都拿不准是不是目标作品(长篇动画常见:字幕组的季号/总集数和 TMDB 对不上),所以本次没有逐条标 ⚠。请按标题自己判断。";
 
-/** The tool-facing view of a snapshot: the ⚠ suffix rendered into each title (same as
- *  the 活期文档), the raw score map stripped (the agent judges titles, not numbers).
- *  Both read paths (searchResources and viewResourceSnapshot) go through here so the
- *  agent can never see two different stories about the same candidates. */
-function presentSnapshotForAgent(snapshot: ResourceSnapshotV2, limit?: number): {
+/** Keep provider order for small results. On overflow prefer the rows the
+ *  title prefilter judged relevant, with provider order as the stable tie-break. */
+function presentSnapshotForAgent(snapshot: ResourceSnapshotV2): {
   snapshot: ResourceSnapshotV2;
+  total: number;
   legend: string | undefined;
   allDroppedWarning: string | undefined;
 } {
-  const scores = snapshot.prefilterScores;
-  if (!scores) return { snapshot, legend: undefined, allDroppedWarning: undefined };
-  // The legend explains a ⚠ the agent can SEE. viewResourceSnapshot truncates its
-  // rows, so a flag past the cut must not pull in a legend for a document that has
-  // no flag in it. `limit` undefined = every row is shown (searchResources).
-  // A flag only helps while it singles out a few rows. On a long-running anime the
-  // fansub numbering (第四季 / 总第78话) disagrees with TMDB's one-season listing, and
-  // the judge doubts nearly every row (Re:从零 patrol: 150 of 155) — a ⚠ on every
-  // line tells the agent nothing and costs tokens on every read. Past that point the
-  // flags are dropped and one line says why.
-  const flags = snapshot.candidates.map((c) => jevUncertaintyFlag(scores[c.id]));
-  // Judged on the rows the agent will actually see (viewResourceSnapshot cuts at `limit`).
-  const shown = limit === undefined ? flags : flags.slice(0, limit);
-  const shownFlagged = shown.filter((flag) => flag !== "").length;
-  if (shown.length >= JEV_FLAG_NOISE_MIN_ROWS && shownFlagged > shown.length / 2) {
-    const { prefilterScores: _scores, prefilterDropped: _dropped, ...rest } = snapshot;
-    return { snapshot: rest, legend: JEV_FLAGS_SUPPRESSED_NOTE, allDroppedWarning: undefined };
+  const { prefilterScores: scores, prefilterDropped: dropped, ...rest } = snapshot;
+  const distinct = [...new Map(snapshot.candidates.map((candidate) => [candidate.id, candidate])).values()];
+  if (scores && distinct.length > RAW_SNAPSHOT_ROW_LIMIT) {
+    distinct.sort((a, b) => (scores[b.id] ?? 0.5) - (scores[a.id] ?? 0.5));
   }
-  let flagged = 0;
-  const candidates = snapshot.candidates.map((c, index) => {
-    const flag = flags[index]!;
-    if (flag && (limit === undefined || index < limit)) flagged += 1;
-    return flag ? { ...c, title: `${c.title}${flag}` } : c;
-  });
-  // Both prefilter fields are stripped: the agent judges titles, not numbers, and the
-  // drop count only ever reaches it through the all-dropped warning below.
-  const { prefilterScores: _scores, prefilterDropped: _dropped, ...rest } = snapshot;
-  const dropped = snapshot.prefilterDropped ?? 0;
+  const visible = distinct.slice(0, RAW_SNAPSHOT_ROW_LIMIT);
+  const flags = visible.map((candidate) => jevUncertaintyFlag(scores?.[candidate.id]));
+  const flagged = flags.filter(Boolean).length;
+  const suppress = visible.length >= JEV_FLAG_NOISE_MIN_ROWS && flagged > visible.length / 2;
+  const candidates = visible.map((candidate, i) =>
+    !suppress && flags[i] ? { ...candidate, title: candidate.title + flags[i] } : candidate,
+  );
   return {
     snapshot: { ...rest, candidates },
-    legend: flagged > 0 ? JEV_UNCERTAIN_LEGEND : undefined,
-    allDroppedWarning: candidates.length === 0 && dropped > 0 ? jevAllDroppedWarning(dropped) : undefined,
+    total: distinct.length,
+    legend: suppress ? JEV_FLAGS_SUPPRESSED_NOTE : flagged > 0 ? JEV_UNCERTAIN_LEGEND : undefined,
+    allDroppedWarning: candidates.length === 0 && dropped ? jevAllDroppedWarning(dropped) : undefined,
   };
+}
+
+export function formatResourceCandidates(snapshot: ResourceSnapshotV2, total: number): string {
+  const singleLine = (text: string) => text.replace(/\s+/g, " ").trim();
+  const rows = snapshot.candidates.map(({ id, title, postedAt, linkHistory }) =>
+    `[${id}] ${singleLine(title)}${postedAt ? ` · 发布 ${postedAt}` : ""}${linkHistory ? ` · ${singleLine(linkHistory)}` : ""}`,
+  );
+  const remaining = total - rows.length;
+  if (remaining > 0) rows.push(`… 还有 ${remaining} 条未显示；需要时可用原名/英文/繁体换词搜索。`);
+  return rows.join("\n");
 }
 
 /** Strip quality/subtitle tokens from a search keyword and fold the resulting
@@ -316,6 +310,8 @@ export type AgentMemoryView = Pick<AgentMemory, "scope" | "name" | "kind" | "des
 export interface SearchToolResult {
   /** Present on a fresh search and on a dedup (the prior snapshot). */
   snapshot?: ResourceSnapshotV2;
+  /** Total distinct rows before applying the model-facing cap. */
+  candidateCount?: number;
   /** True when the keyword was already searched — returned without re-hitting the provider. */
   deduped?: boolean;
   /** Set when the search budget is exhausted; the agent must decide from what it has. */
@@ -679,9 +675,15 @@ export class TaskSandbox {
     return !this.replaceGuardedEpisodes().has(token) || this.reportedEpisodes.get(token) === "replaced";
   }
 
-  /** Search one keyword. Repeats are deduped (no extra provider hit); distinct
-   *  searches are capped by the budget. Every observed snapshot is recorded so a
-   *  later transferCandidate can be bound to a snapshot seen in THIS task. */
+  private hadExtraSearch = false;
+
+  needsSearchReflection(): boolean {
+    return this.hadExtraSearch || this.searchLog.some(({ outcome }) => outcome !== "ok") ||
+      (this.rawSnapshot !== null && !isSnapshotHealthTrusted(this.rawSnapshot));
+  }
+
+  /** Search one keyword. Repeats are deduped and distinct searches are capped.
+   *  Transfers remain bound to this task's observed snapshots. */
   async searchResources(keyword: string): Promise<SearchToolResult> {
     // C5 guardrail: PanSou wildcard-matches share titles, which almost never carry
     // 画质/字幕 markers — so a quality/subtitle-laden keyword collapses recall to a
@@ -721,7 +723,7 @@ export class TaskSandbox {
     // repeatNotice — so the comparison normalizes it first.
     const digestHint =
       this.pendingDigest && normalizeSearchKeyword(this.pendingDigest.keyword) !== normalized
-        ? `提示：上一快照「${this.pendingDigest.keyword}」有 ${this.pendingDigest.count} 个候选尚未筛过——候选列表就在你此前那次 searchResources 的返回里，回读不花预算；先消化再换词通常更快。`
+        ? `提示：上一快照「${this.pendingDigest.keyword}」共 ${this.pendingDigest.count} 条，请先考虑已看到的候选再换词。`
         : undefined;
     if (digestHint) this.pendingDigest = null;
 
@@ -754,6 +756,7 @@ export class TaskSandbox {
       if (cachedView.allDroppedWarning) dedupWarnings.push(cachedView.allDroppedWarning);
       return {
         snapshot: cachedView.snapshot,
+        candidateCount: cachedView.total,
         deduped: true,
         repeatNotice: this.repeatNotice(effectiveKeyword, count, cachedSnapshot.candidates.length),
         ...(notice ? { notice } : {}),
@@ -789,6 +792,7 @@ export class TaskSandbox {
     }
     // "fresh" and "reserve" both perform the search; "reserve" (movie 8+2) attaches
     // the note that flips the agent into last-resort subtitle-fallback mode.
+    this.hadExtraSearch = true;
     let snapshot: ResourceSnapshotV2;
     try {
       snapshot = await this.provider.search(effectiveKeyword);
@@ -868,6 +872,7 @@ export class TaskSandbox {
 
     return {
       snapshot: view.snapshot,
+      candidateCount: view.total,
       ...(decision === "reserve" ? { note: this.reserveNote() } : {}),
       ...(notice ? { notice } : {}),
       ...(searchWarnings.length > 0 ? { warnings: searchWarnings } : {}),
@@ -1293,7 +1298,14 @@ export class TaskSandbox {
    *  the mark; which episodes that transfer carried stays the agent's judgment. The
    *  mark still neither counts toward coverage nor leaves the sandbox in finish()
    *  until reportReplacement records the episode replaced (see countsAsObtained). */
-  async markObtained(input: { codes: string[]; subtitleFallback?: boolean }): Promise<{ confirmed: string[] }> {
+  async markObtained(input: {
+    codes: string[];
+    subtitleFallback?: boolean;
+    discardStaging?: boolean;
+    finish?: boolean;
+  }): Promise<{ confirmed: string[]; finished?: Awaited<ReturnType<TaskSandbox["finish"]>> }> {
+    // Validate replacement reporting BEFORE a combined call can discard anything.
+    if (input.finish) this.assertReplacementReported();
     if (this.replace && this.succeededCandidates.size === 0) {
       const guarded = this.replaceGuardedEpisodes();
       const early = input.codes.filter((code) => guarded.has(code));
@@ -1311,7 +1323,14 @@ export class TaskSandbox {
     if (input.subtitleFallback) {
       this.subtitleFallbackUsed = true;
     }
-    return { confirmed: input.codes };
+    if (input.discardStaging) {
+      if (!this.isCoverageMet()) {
+        throw new Error("SANDBOX_INCOMPLETE_COVERAGE: marks recorded; inspect remaining files before discarding staging");
+      }
+      await this.discardStaging();
+    }
+    const finished = input.finish ? await this.declareFinish() : undefined;
+    return { confirmed: input.codes, ...(finished ? { finished } : {}) };
   }
 
   /** TV/anime clean-up: wipe THIS task's staging dir wholesale after the agent has
@@ -1399,6 +1418,11 @@ export class TaskSandbox {
    *  the rest as not_found, and a message whose episodes were never identified is
    *  answered as unidentified). */
   async declareFinish(): Promise<Awaited<ReturnType<TaskSandbox["finish"]>>> {
+    this.assertReplacementReported();
+    return this.finish();
+  }
+
+  private assertReplacementReported(): void {
     if (this.replace) {
       const nothingRequested = this.replace.hasMessages && this.replaceEpisodes().length === 0;
       if (nothingRequested || (this.replace.untaggedMessages > 0 && !this.identifiedThisRun())) {
@@ -1413,7 +1437,6 @@ export class TaskSandbox {
         );
       }
     }
-    return this.finish();
   }
 
   /** Requested or rejected episodes with no reportReplacement yet, in request order. */
@@ -2157,6 +2180,7 @@ export class TaskSandbox {
       searchError = error;
     }
     if (snapshot === undefined || !isSnapshotEvidenceUsable(snapshot)) {
+      this.hadExtraSearch = true;
       await new Promise((resolve) => setTimeout(resolve, this.presearchRetryDelayMs));
       try {
         const retried = await this.provider.search(keyword);
@@ -2194,40 +2218,25 @@ export class TaskSandbox {
   /** Read-only tool: view the pre-warmed raw snapshot as a structured document.
    *  Free, repeatable, does NOT consume search budget. Each row is id + title,
    *  plus · 发布 YYYY-MM-DD when postedAt is known, then · 近 30 天转过… when
-   *  linkHistory is set (truncated at 120 if excessive). */
-  viewResourceSnapshot(): { document: string; candidateCount: number } {
+   *  linkHistory is set (truncated at 60 if excessive). */
+  viewResourceSnapshot(): { document: string; candidateCount: number; keyword?: string; snapshotId?: string } {
     if (!this.rawSnapshot) {
-      return {
-        document: "No raw snapshot available. Call primeRawSnapshot first.",
-        candidateCount: 0,
-      };
+      return { document: "No raw snapshot available. Search the bare title.", candidateCount: 0 };
     }
-
-    // A flag means the judge was not confident this is the target: the uncertain band,
-    // or a drop-band row the containment floor kept because its title contains the
-    // target's name. Kept and flagged so the agent looks twice.
-    // Same presenter as searchResources: one story, two read paths.
-    const view = presentSnapshotForAgent(this.rawSnapshot, RAW_SNAPSHOT_ROW_LIMIT);
-    const candidates = view.snapshot.candidates;
-    const total = candidates.length;
-    const truncated = candidates.slice(0, RAW_SNAPSHOT_ROW_LIMIT);
-    const remaining = total - truncated.length;
-
-    let document = `📋 Raw snapshot (${total} candidates):\n\n`;
-
-    for (const candidate of truncated) {
-      const posted = candidate.postedAt ? ` · 发布 ${candidate.postedAt}` : "";
-      const history = candidate.linkHistory ? ` · ${candidate.linkHistory}` : "";
-      document += `[${candidate.id}] ${candidate.title}${posted}${history}\n`;
-    }
-
-    if (remaining > 0) {
-      document += `\n... 还有 ${remaining} 条。如需更多,可用 searchResources 搜繁体/英文关键词。\n`;
-    }
-    if (view.legend) document += `\n${view.legend}\n`;
-    if (view.allDroppedWarning) document += `\n${view.allDroppedWarning}\n`;
-
-    return { document, candidateCount: total };
+    const view = presentSnapshotForAgent(this.rawSnapshot);
+    const { id, keyword } = view.snapshot;
+    return {
+      document: [
+        `📋 Raw snapshot ${id} (${view.total} candidates):`,
+        formatResourceCandidates(view.snapshot, view.total),
+        sourceHealthWarning(view.snapshot.sourceHealth),
+        view.legend,
+        view.allDroppedWarning,
+      ].filter(Boolean).join("\n") + "\n",
+      snapshotId: id,
+      candidateCount: view.total,
+      keyword,
+    };
   }
 
   /** Pre-warm the assrt subtitle snapshot (system-initiated, like primeRawSnapshot).

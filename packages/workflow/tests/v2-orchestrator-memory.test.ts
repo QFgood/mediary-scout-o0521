@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MockLanguageModelV3 } from "ai/test";
 import { runAcquisitionV2 } from "../src/acquisition-v2/orchestrator.js";
 import type { ResourceProvider } from "../src/ports.js";
@@ -29,11 +29,13 @@ describe("runAcquisitionV2 — agent memory", () => {
     await store.upsertAgentMemory({ accountId: "acct_1", titleKey: null, entry: { scope: "global", name: "guangya-empty", description: "光鸭分享常列不出文件", kind: "drive", body: "global body" }, now: "2026-09-20T00:00:00.000Z" });
 
     const systems: string[] = [];
+    let firstUserMessage = "";
     let i = 0;
     const model = new MockLanguageModelV3({
       doGenerate: async (options) => {
         const sys = JSON.stringify(options.prompt.find((m) => m.role === "system") ?? "");
         systems.push(sys);
+        firstUserMessage ||= JSON.stringify(options.prompt.find((m) => m.role === "user"));
         i += 1;
         const isReflection = sys.includes("reviewing an acquisition run");
         if (!isReflection) {
@@ -59,7 +61,8 @@ describe("runAcquisitionV2 — agent memory", () => {
       memory: { store, accountId: "acct_1", now: () => "2026-09-25T00:00:00.000Z" },
     });
 
-    const main = systems[0]!;
+    expect(systems[0]).not.toContain("old-note");
+    const main = firstUserMessage;
     expect(main).toContain("old-note");
     expect(main).toContain("上次搜 X 0 命中");
     expect(main).toContain("guangya-empty");
@@ -175,7 +178,7 @@ describe("runAcquisitionV2 — the prompt says which drive this run is on (Copil
       doGenerate: async (options) => {
         const sys = JSON.stringify(options.prompt.find((m) => m.role === "system") ?? "");
         i += 1;
-        if (!sys.includes("reviewing an acquisition run") && !system) system = sys;
+        if (!sys.includes("reviewing an acquisition run") && !system) system = JSON.stringify(options.prompt.find((m) => m.role === "user"));
         if (i === 1) return tool("reportNoCoverage", { reason: "none" }, i);
         return text("done");
       },
@@ -232,5 +235,82 @@ describe("runAcquisitionV2 — upgrade: brand-tagged notes stay editable by that
     const rows = await store.listAgentMemories({ accountId: "acct_1", scope: "title", titleKey: "tmdb_movie_1241918" });
     expect(rows.find((m) => m.name === "old-115")).toMatchObject({ body: "新", provider: "cs_115_y" });
     expect(rows.find((m) => m.name === "old-gy")).toMatchObject({ body: "光鸭", provider: "guangya" });
+  });
+});
+
+describe("runAcquisitionV2 — reflection gate", () => {
+  it.each([
+    { scenario: "clean", coverage: true, reflections: 0 },
+    { scenario: "extra search", coverage: true, reflections: 1 },
+    { scenario: "failed transfer", coverage: true, reflections: 1 },
+    { scenario: "discarded pack", coverage: true, reflections: 1 },
+    { scenario: "missing coverage", coverage: false, reflections: 1 },
+    { scenario: "tool error", coverage: true, reflections: 1 },
+    { scenario: "system error", coverage: false, reflections: 1 },
+  ])("$scenario → $reflections reflection turns", async ({ scenario, coverage, reflections }) => {
+    const releaseProvider: ResourceProvider = {
+      search: async ({ keyword }) => {
+        const id = keyword === "Show" ? "raw" : "alternate";
+        return {
+          id, keyword, provider: "pansou", createdAt: "2026-09-25T00:00:00.000Z",
+          candidates: ["bad", "good"].map((candidate, index) => ({
+            id: `${id}-${candidate}`, snapshotId: id, index, title: `Show S01E01 ${candidate}`,
+            type: "115", source: "pansou", providerPayload: {},
+          })),
+        };
+      },
+    };
+    const savedFile = {
+      id: "good-file", storageDirectoryId: "staging", name: "Show.S01E01.mkv",
+      sizeBytes: 512, episodeCode: "S01E01", providerFileId: "good-file",
+    };
+    const executor = new FakeStorageExecutor({
+      directories: { staging: [], season: [] },
+      transferOutcomes: {
+        "raw-good": { status: "succeeded", providerMessage: "saved", files: [savedFile] },
+        "raw-bad": scenario === "discarded pack"
+          ? { status: "succeeded", providerMessage: "saved", files: [{ ...savedFile, id: "bad-file", providerFileId: "bad-file", name: "extra.mkv" }] }
+          : { status: "failed", files: [], providerMessage: "分享已过期" },
+      },
+    });
+    const actions = [
+      ...(scenario === "extra search" ? [tool("searchResources", { keyword: "Show original" }, 0)] : []),
+      ...(scenario === "failed transfer" || scenario === "discarded pack"
+        ? [tool("transferCandidate", { snapshotId: "s1", candidateId: "s1-1" }, 1)] : []),
+      ...(scenario === "tool error"
+        ? [tool("moveToSeason", { moves: [{ season: 1, fileIds: ["missing"] }] }, 2)] : []),
+      ...(coverage ? [
+        tool("transferCandidate", { snapshotId: "s1", candidateId: "s1-2" }, 3),
+        tool("moveToSeason", { moves: [{ season: 1, fileIds: ["good-file"] }] }, 4),
+        tool("markObtained", { codes: ["S01E01"], discardStaging: true, finish: true }, 5),
+      ] : []),
+    ];
+    let reflectionCalls = 0;
+    let next = 0;
+    const model = new MockLanguageModelV3({
+      doGenerate: async ({ prompt }) => {
+        if (JSON.stringify(prompt[0]).includes("reviewing an acquisition run")) {
+          reflectionCalls++;
+          return text("nothing to write");
+        }
+        if (scenario === "system error") throw new Error("agent aborted");
+        return actions[next++] ?? text("no release");
+      },
+    });
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    try {
+      const run = runAcquisitionV2({
+        provider: releaseProvider, executor, model, workflowRunId: "reflection-gate",
+        target: { kind: "tv", title: "Show", aliases: [], seasons: [1], missingEpisodes: ["S01E01"], qualityPreference: "high", tmdbId: 42 },
+        stagingDirectoryId: "staging", targetSeasonDirectoryIds: { 1: "season" },
+        memory: { store: new InMemoryWorkflowRepository(), accountId: "acct_1" },
+      });
+      if (scenario === "system error") await expect(run).rejects.toThrow("agent aborted");
+      else await expect(run).resolves.toMatchObject({ coverage: { coverageMet: coverage } });
+      expect(reflectionCalls).toBe(reflections);
+      if (!reflections) expect(log).toHaveBeenCalledWith(expect.stringContaining("skipped=clean_run"));
+    } finally {
+      log.mockRestore();
+    }
   });
 });

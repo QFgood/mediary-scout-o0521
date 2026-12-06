@@ -523,8 +523,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   if (userRequest || protectExisting) await sandbox.captureProtectedFiles();
   const loadedMemory = await loadMemoryForRun(request, memoryBinding);
 
-  // Pre-warm the raw snapshot (bare title) BEFORE building the system prompt, so the
-  // prefetchedCandidateCount pointer can be injected. If the provider fails (network
+  // Pre-warm the raw snapshot (bare title) before building the task message. If the provider fails (network
   // error, etc.), gracefully degrade: no pointer, agent searches normally.
   // A staging recovery does not search at all.
   let prefetchedCandidateCount: number | undefined;
@@ -621,6 +620,61 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     ...(request.stagingRecovery ? { stagingRecovery: true as const } : {}),
   };
 
+  // Reflect only on runs with something to learn. Recovery organizes old files.
+  async function reflectOnRun(coverage: AcquisitionAgentResult["coverage"], hadError: boolean): Promise<void> {
+    if (!memoryBinding || request.stagingRecovery) return;
+    const searches = sandbox.searchHistory();
+    const attempts = storage.attempts().map((attempt) => ({
+      ...attempt,
+      ...sandbox.materializedFateOf(attempt.materializedFileIds),
+    }));
+    const auditEvents = sandbox.auditTrail();
+    const clean = coverage.coverageMet && !userRequest && !hadError &&
+      !sandbox.needsSearchReflection() &&
+      !auditEvents.some(({ type }) => type === "search_source_unhealthy") &&
+      attempts.every(({ status, kept, thrownAway }) =>
+        status === "succeeded" && !(kept === 0 && (thrownAway ?? 0) > 0));
+    if (clean) {
+      console.log(`[memory] run ${request.workflowRunId} title=${memoryBinding.titleKey} skipped=clean_run`);
+      return;
+    }
+    // Built from outside data (candidate titles, provider messages) — inside the
+    // best-effort boundary: a digest that cannot be built falls back to the coverage
+    // line; it never turns a finished acquisition into a failed run.
+    let digest: string;
+    try {
+      digest = buildReflectionDigest({
+        searches,
+        ...(memoryDrive ? { drive: memoryDrive } : {}),
+        ...(request.storageProvider ? { driveBrand: request.storageProvider } : {}),
+        // Attempts store the provider's real candidate id; the sandbox tracked each
+        // file under the alias the agent passed. The file ids are the same on both.
+        attempts,
+        candidateTitle: (id) => registry.get(id)?.title,
+        coverage,
+        auditEvents,
+      });
+    } catch (error) {
+      digest = `COVERAGE: ${coverage.coverageMet ? "met" : "NOT met"} (details unavailable: ${error instanceof Error ? error.message.slice(0, 120) : "unknown"})`;
+    }
+    if (hadError) digest += "\nSYSTEM: the agent encountered a tool error or interrupted response.";
+    if (userRequest) {
+      // Facts only: the matching instruction goes outside the fence (userRequest below).
+      const outcomes = [...replaceResults.values()].map((r) => `${r.episode} ${r.outcome}`).join(", ");
+      digest += `\nUSER REQUEST: ${outcomes || "(no episodes reported)"}`;
+    }
+    const reflection = await runMemoryReflection({
+      sandbox,
+      model: request.model,
+      digest,
+      memory: loadedMemory ?? { title: [], globalIndex: [] },
+      ...(userRequest ? { userRequest: true } : {}),
+    });
+    console.log(
+      `[memory] run ${request.workflowRunId} title=${memoryBinding.titleKey} ${reflection.ran ? `changes=${reflection.changes}` : `skipped=${reflection.skipped ?? "-"}`}`,
+    );
+  }
+
   let result: AcquisitionAgentResult;
   try {
     result =
@@ -628,6 +682,11 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
         ? await runTvAnimeTaskAgent({ ...common, target: stripKind(request.target) })
         : await runMovieTaskAgent({ ...common, target: stripKind(request.target) });
   } catch (error) {
+    try {
+      await reflectOnRun(await sandbox.finish(), true);
+    } catch (reflectionError) {
+      console.warn("[memory] reflection after acquisition error failed", reflectionError);
+    }
     const attempted = storage.attempts().length > 0 || (await sandbox.hasTransferEvidence());
     throw attachTransferAttemptedOnThrow(error, attempted);
   }
@@ -660,46 +719,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   });
   const resourceSnapshots = provider.snapshots();
 
-  // Post-run reflection: best-effort, never changes the outcome.
-  // A staging recovery is not an acquisition the next run should learn from.
-  if (memoryBinding && !request.stagingRecovery) {
-    // Built from outside data (candidate titles, provider messages) — inside the
-    // best-effort boundary: a digest that cannot be built falls back to the coverage
-    // line; it never turns a finished acquisition into a failed run.
-    let digest: string;
-    try {
-      digest = buildReflectionDigest({
-        searches: sandbox.searchHistory(),
-        ...(memoryDrive ? { drive: memoryDrive } : {}),
-        ...(request.storageProvider ? { driveBrand: request.storageProvider } : {}),
-        // Attempts store the provider's real candidate id; the sandbox tracked each
-        // file under the alias the agent passed. The file ids are the same on both.
-        attempts: transferAttempts.map((attempt) =>
-          attempt.fate ? { ...attempt, kept: attempt.fate.kept, thrownAway: attempt.fate.thrownAway } : attempt,
-        ),
-        candidateTitle: (id) => registry.get(id)?.title,
-        coverage: result.coverage,
-        auditEvents: sandbox.auditTrail(),
-      });
-    } catch (error) {
-      digest = `COVERAGE: ${result.coverage.coverageMet ? "met" : "NOT met"} (details unavailable: ${error instanceof Error ? error.message.slice(0, 120) : "unknown"})`;
-    }
-    if (userRequest) {
-      // Facts only: the matching instruction goes outside the fence (userRequest below).
-      const outcomes = [...replaceResults.values()].map((r) => `${r.episode} ${r.outcome}`).join(", ");
-      digest += `\nUSER REQUEST: ${outcomes || "(no episodes reported)"}`;
-    }
-    const reflection = await runMemoryReflection({
-      sandbox,
-      model: request.model,
-      digest,
-      memory: loadedMemory ?? { title: [], globalIndex: [] },
-      ...(userRequest ? { userRequest: true } : {}),
-    });
-    console.log(
-      `[memory] run ${request.workflowRunId} title=${memoryBinding.titleKey} ${reflection.ran ? `changes=${reflection.changes}` : `skipped=${reflection.skipped ?? "-"}`}`,
-    );
-  }
+  await reflectOnRun(result.coverage, result.hadError === true);
   const decisions = buildAgentDecisions({
     transferAttempts,
     resourceSnapshots,

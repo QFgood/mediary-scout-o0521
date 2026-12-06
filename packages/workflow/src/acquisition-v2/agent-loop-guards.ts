@@ -1,4 +1,4 @@
-import type { StopCondition, ToolSet } from "ai";
+import type { ModelMessage, StopCondition, ToolSet } from "ai";
 import { shouldStopForRepetition, type ToolStepSignature } from "./repetition-stop.js";
 
 /**
@@ -18,12 +18,7 @@ export const REMIND_WITHIN_STEPS = 10;
 
 /** Calm wrap-up nudge (R3: must NOT scare the agent into dropping still-gettable episodes). */
 export const STEP_50_REMINDER =
-  "【进度提醒】本次任务已接近步数预算(约剩 10 步)。这是正常的收尾信号,不是失败。请:" +
-  "① 不要再发起任何新的搜索或转存(searchResources / transferCandidate / transferUntilLanded 都不要);" +
-  "② 把已转存好的归位(TV/动漫用 moveToSeason 入季;电影用 flattenMovie 收进影片目录)、对确实落盘的 markObtained;" +
-  "③ 打扫战场:TV/动漫用 discardStaging 清空 staging;电影没有独立 staging——由 flattenMovie(见②)负责就地清掉包装目录,不要用 discardStaging;④ finish。" +
-  "这次没来得及拿的集不要紧——只要没被 markObtained,下次每日巡检会自动发现并补齐。" +
-  "请稳妥收尾,绝不要为赶进度草率丢弃还能拿到的资源。";
+  "【进度提醒】步数接近上限，正常收尾：停止搜索和转存。归位并标记已核实的文件（剧集 moveToSeason，电影 flattenMovie），核对后仅清理独立 staging（discardStaging），完成必要的换源报告后 finish。剩余缺集留待巡检。";
 
 /** Default SOFT-warning threshold, used only as a fallback when the hard budget is
  *  unknown (storage without apiCallBudget). In production the threshold is DERIVED
@@ -45,13 +40,7 @@ export function budgetSoftThreshold(hardBudget: number): number {
 /** Calm wrap-up nudge for the 115 call budget — mirrors STEP_50_REMINDER's tone.
  *  No hardcoded numbers: the threshold is configurable, so the text stays generic. */
 export const BUDGET_REMINDER =
-  "【网盘调用提醒】本次任务的 115 接口调用已接近预算上限。这是正常的收尾信号,不是失败。请:" +
-  "① 不要再发起任何新的搜索或转存(searchResources / transferCandidate / transferUntilLanded 都不要);" +
-  "② 对确实落盘的 markObtained、把已转存好的归位(TV/动漫用 moveToSeason 入季;电影用 flattenMovie 收进影片目录);" +
-  "③ 打扫战场:TV/动漫用 discardStaging 清空 staging;电影已落影片目录、flattenMovie 已就地清理,不要再 discardStaging;④ finish。" +
-  "这次没来得及拿的集不要紧——只要没被 markObtained,下次每日巡检会自动补齐。" +
-  "请立刻稳妥收尾:调用一旦到硬上限会被强制中断,别把预算耗在还没收尾上。" +
-  "系统会在硬上限之前的保留额处直接拒绝转存类调用(transferCandidate / transferUntilLanded / transferSubtitle),剩余额度只留给收尾——转存被拒不是让你换一个再试,是必须立刻收尾的信号。";
+  "【网盘调用提醒】115 接口接近预算上限。正常收尾：停止搜索及转存（含 transferSubtitle），保留额只供归位、markObtained、必要的清理及换源报告。剧集核对后才 discardStaging，电影只需 flattenMovie；然后 finish。被预算护栏拒绝时不要换源再试。";
 
 /** The step-cap reminder as a pure nudge (text or null) — within the last
  *  `within` steps before the cap. Composable with other nudges in prepareStep. */
@@ -74,8 +63,8 @@ export function budgetReflectionNudge(
 
 // Minimal structural view of an AI-SDK StepResult — only the fields we read.
 interface StepLike {
-  toolCalls?: ReadonlyArray<{ toolName: string; input: unknown }>;
-  toolResults?: ReadonlyArray<{ output: unknown }>;
+  toolCalls?: ReadonlyArray<{ toolName: string; input: unknown; toolCallId?: string }>;
+  toolResults?: ReadonlyArray<{ output: unknown; toolName?: string; toolCallId?: string }>;
 }
 
 /** Normalize one loop step into a comparable signature (ids/timestamps excluded — input+output only). */
@@ -187,18 +176,17 @@ export function buildNoCoverageStop<TOOLS extends ToolSet = ToolSet>(): StopCond
  *    with nothing done. Unmet coverage hands judgment back to the model; a model
  *    that loops finish anyway is caught by the repetition stop / step cap. */
 export function hasSuccessfulFinish(steps: ReadonlyArray<StepLike>): boolean {
-  for (const step of steps) {
-    if (!(step.toolCalls ?? []).some((c) => c.toolName === "finish")) {
-      continue;
-    }
-    for (const result of step.toolResults ?? []) {
-      const output = result.output as { error?: unknown; coverageMet?: unknown } | undefined;
-      if (output && output.error === undefined && output.coverageMet === true) {
-        return true;
-      }
-    }
-  }
-  return false;
+  return steps.some((step) => (step.toolResults ?? []).some((result, index) => {
+    const name = result.toolName ?? step.toolCalls?.[index]?.toolName;
+    const output = result.output as {
+      error?: unknown;
+      coverageMet?: unknown;
+      finished?: { coverageMet: boolean };
+    } | undefined;
+    if (!output || output.error !== undefined) return false;
+    return (name === "finish" && output.coverageMet === true) ||
+      (name === "markObtained" && output.finished?.coverageMet === true);
+  }));
 }
 
 /** A StopCondition that ends the loop once the agent has successfully declared finish. */
@@ -206,35 +194,13 @@ export function buildFinishStop<TOOLS extends ToolSet = ToolSet>(): StopConditio
   return ({ steps }) => hasSuccessfulFinish(steps as ReadonlyArray<StepLike>);
 }
 
-/**
- * The reflection nudge, as a pure decision: within the last REMIND_WITHIN_STEPS
- * steps before the cap, return the base system text + reminder (to override the
- * step's system message); otherwise undefined (no override). Pure → unit-testable.
- */
-export function reflectionSystemOverride(input: {
-  stepNumber: number;
-  maxSteps: number;
-  baseSystem: string;
-  remindWithinSteps?: number;
-}): string | undefined {
-  const nudge = stepReflectionNudge(input.stepNumber, input.maxSteps, input.remindWithinSteps);
-  return nudge ? `${input.baseSystem}\n\n${nudge}` : undefined;
-}
-
-/**
- * Compose the applicable wrap-up nudges (step-cap AND/OR 115 budget) onto the base
- * system for one step. Returns the overridden system text, or undefined when no
- * nudge applies. Both can fire at once (near the step cap AND over budget) — then
- * both are appended. Pure → unit-testable; prepareStep just calls this.
- */
 /** A recovery does not search, and an episode the DB already has is not re-fetched. */
 export const RECOVERY_WRAP_UP_REMINDER =
   "【进度提醒】这次整理快到上限了。请:① 已确认是季目录缺的视频,moveToSeason 入季并 markObtained;② 还没判断清楚的文件不要删,也不要 discardStaging——留着,下次会再整理;③ finish。";
 
-export function prepareStepSystemOverride(input: {
+export function prepareStepReminder(input: {
   stepNumber: number;
   maxSteps: number;
-  baseSystem: string;
   apiCallsSpent?: number;
   remindWithinSteps?: number;
   budgetSoftAt?: number;
@@ -245,9 +211,64 @@ export function prepareStepSystemOverride(input: {
   const budgetNudge = budgetReflectionNudge(input.apiCallsSpent, input.budgetSoftAt);
   if (input.stagingRecovery) {
     return stepNudge !== null || budgetNudge !== null
-      ? `${input.baseSystem}\n\n${RECOVERY_WRAP_UP_REMINDER}`
+      ? RECOVERY_WRAP_UP_REMINDER
       : undefined;
   }
   const nudges = [stepNudge, budgetNudge].filter((nudge): nudge is string => nudge !== null);
-  return nudges.length > 0 ? [input.baseSystem, ...nudges].join("\n\n") : undefined;
+  return nudges.length > 0 ? nudges.join("\n") : undefined;
+}
+
+/** Fold evidence only in the model's view. Keep tool call IDs, refusals and
+ *  the latest successful tree for each directory (one all-target view covers every season). */
+export function compactAcquisitionMessages(messages: ModelMessage[]): ModelMessage[] {
+  const targetScopes = new Map<string, number | "all">();
+  for (const message of messages) {
+    if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
+    for (const part of message.content) {
+      if (part.type !== "tool-call" || part.toolName !== "inspectTargetDir") continue;
+      const input = part.input as { season?: number } | undefined;
+      targetScopes.set(part.toolCallId, input?.season ?? "all");
+    }
+  }
+
+  const seenTrees = new Set<string | number>();
+  let age = 1;
+  const compacted = [...messages];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]!;
+    if (message.role === "assistant") age++;
+    if (message.role !== "tool") continue;
+    let changed = false;
+    const content = [...message.content];
+    // Update scope tracking from newest to oldest, including results we keep intact.
+    for (let j = content.length - 1; j >= 0; j--) {
+      const part = content[j]!;
+      if (part.type !== "tool-result" || part.output.type !== "json") continue;
+      const value = part.output.value;
+      let summary: string | undefined;
+      if (part.toolName === "inspectStaging" || part.toolName === "inspectTargetDir") {
+        if (!Array.isArray(value)) continue;
+        const scope = part.toolName === "inspectStaging" ? "staging" : targetScopes.get(part.toolCallId);
+        if (scope === undefined) continue;
+        const superseded = seenTrees.has(scope) || (typeof scope === "number" && seenTrees.has("all"));
+        seenTrees.add(scope);
+        if (superseded && age > 2) {
+          summary = `[已折叠历史目录树：${scope === "staging" ? "暂存" : scope === "all" ? "目标目录" : `第 ${scope} 季`}] ${value.length} 项`;
+        }
+      } else if (age > 2 && (part.toolName === "viewResourceSnapshot" || part.toolName === "searchResources")) {
+        if (!value || typeof value !== "object" || Array.isArray(value) || typeof value["candidateCount"] !== "number") continue;
+        const keyword = typeof value["keyword"] === "string"
+          ? value["keyword"].replace(/\s+/g, " ").slice(0, 100)
+          : "预搜";
+        const id = typeof value["snapshotId"] === "string" ? `，快照=${value["snapshotId"]}` : "";
+        summary = `[已折叠历史搜索快照：关键词=${keyword}${id}，共 ${value["candidateCount"]} 条]`;
+      }
+      if (summary) {
+        content[j] = { ...part, output: { type: "text", value: summary } };
+        changed = true;
+      }
+    }
+    if (changed) compacted[i] = { ...message, content };
+  }
+  return compacted;
 }

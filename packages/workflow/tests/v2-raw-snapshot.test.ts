@@ -1,10 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { buildSandboxToolSet } from "../src/acquisition-v2/agent-loop.js";
 import { TaskSandbox } from "../src/acquisition-v2/sandbox.js";
 import { FakeResourceProviderV2 } from "../src/acquisition-v2/fake-provider.js";
 import type { ResourceProviderV2, ResourceSnapshotV2 } from "../src/acquisition-v2/fake-provider.js";
 import { Storage115Simulator } from "../src/acquisition-v2/storage-115-simulator.js";
-import { buildTvAnimeSystemPrompt, buildMovieSystemPrompt } from "../src/acquisition-v2/task-agents.js";
+import { buildTaskAgentContext, buildTvAnimeSystemPrompt } from "../src/acquisition-v2/task-agents.js";
 import { JEV_UNCERTAIN_LEGEND } from "../src/jev-judge.js";
 import type { JevJudgeTarget } from "../src/jev-judge.js";
 import { JevPrefilterProvider } from "../src/jev-prefilter-provider.js";
@@ -121,7 +120,7 @@ describe("raw snapshot pre-warming", () => {
     // 不抛错,不耗预算
   });
 
-  it("viewResourceSnapshot truncates at 120 candidates and notes remaining count", async () => {
+  it("viewResourceSnapshot truncates at 60 candidates and notes remaining count", async () => {
     const manyCandidates = Array.from({ length: 150 }, (_, i) => `Candidate ${i + 1}`);
     const sandbox = await createTestSandbox(manyCandidates, "title");
     await sandbox.primeRawSnapshot("title");
@@ -130,95 +129,26 @@ describe("raw snapshot pre-warming", () => {
 
     expect(snap.candidateCount).toBe(150);
     // 文档应截断并提示
-    expect(snap.document).toMatch(/还有.*条|还有 30 条|截断|更多/);
-    // 实际文档中的候选数应 <= 120
+    expect(snap.document).toMatch(/还有.*条|还有 90 条|截断|更多/);
+    // 实际文档中的候选数应 <= 60
     const lines = snap.document.split("\n").filter(line => line.match(/\[c\d+\]/));
-    expect(lines.length).toBeLessThanOrEqual(120);
+    expect(lines.length).toBeLessThanOrEqual(60);
   });
 });
 
-describe("system prompt carries raw snapshot pointer", () => {
-  it("TV prompt includes prefetched candidate count and pointer when provided", () => {
-    const prompt = buildTvAnimeSystemPrompt({ prefetchedCandidateCount: 84 });
-
-    expect(prompt).toContain("84");
-    expect(prompt).toMatch(/预搜|pre.*search|already.*search/i);
-    expect(prompt).toContain("viewResourceSnapshot");
-  });
-
-  it("movie prompt includes prefetched candidate count and pointer when provided", () => {
-    const prompt = buildMovieSystemPrompt({ prefetchedCandidateCount: 185 });
-
-    expect(prompt).toContain("185");
-    expect(prompt).toMatch(/预搜|pre.*search|already.*search/i);
-    expect(prompt).toContain("viewResourceSnapshot");
-  });
-
-  it("prompt does NOT embed the full candidate list (only a pointer + count)", () => {
-    // 即使有 150 个候选,prompt 里不应该有全量标题列表
-    const prompt = buildTvAnimeSystemPrompt({ prefetchedCandidateCount: 150 });
-
-    // 应该只有计数,不应该有类似 "[c0] Title A\n[c1] Title B..." 的大段列表
-    // 用一个启发式检查:不应该有多个 [cN] 格式的 id
-    const idMatches = prompt.match(/\[c\d+\]/g);
-    expect(idMatches).toBeNull(); // 完全没有候选 id,或最多有示例性的 1-2 个
-  });
-
-  it("tells the agent what the 近 30 天 note means, on both the raw pointer and the search tools", () => {
-    const fact = "none of the files those transfers landed ended up in the library";
-    for (const prompt of [
-      buildTvAnimeSystemPrompt({ prefetchedCandidateCount: 12 }),
-      buildMovieSystemPrompt({ prefetchedCandidateCount: 12 }),
-      buildTvAnimeSystemPrompt({
-        prefetchedCandidateCount: 12,
-        userRequests: { messages: [{ body: "换一版", episodeTags: ["S01E01"], createdAt: "2026-09-27T00:00:00.000Z" }], rejected: [], pending: [] },
-      }),
-    ]) {
-      expect(prompt).toContain("近 30 天转过");
-      expect(prompt).toContain("文件每次都被丢掉");
-      expect(prompt).toContain(fact);
-      expect(prompt).not.toContain("held only files the library already had");
-    }
-    const sandbox = new TaskSandbox({
-      provider: new FakeResourceProviderV2({ results: {} }),
-      need: ["S01E01"],
+describe("snapshot pointers and pre-search evidence", () => {
+  it.each(["tv", "movie"] as const)("%s receives both snapshot pointers in the user context", (kind) => {
+    const prompt = buildTaskAgentContext(kind, {
+      prefetchedCandidateCount: 84, subtitle: true, subtitleCandidateCount: 12,
     });
-    const tools = buildSandboxToolSet(sandbox);
-    for (const name of ["viewResourceSnapshot", "searchResources"] as const) {
-      const description = tools[name]!.description ?? "";
-      expect(description).toContain("近 30 天转过");
-      expect(description).toContain("文件每次都被丢掉");
-      expect(description).toContain(fact);
-      expect(description).not.toContain("held only files the library already had");
-    }
+    expect(prompt).toContain("84 candidates");
+    expect(prompt).toContain("viewResourceSnapshot");
+    expect(prompt).toContain("viewSubtitleSnapshot");
+    expect(prompt).toContain("12 subtitle packages");
   });
 
-  it("prompt without prefetchedCandidateCount does NOT mention raw snapshot", () => {
-    const tvPrompt = buildTvAnimeSystemPrompt({});
-    const moviePrompt = buildMovieSystemPrompt({});
-
-    expect(tvPrompt).not.toContain("viewResourceSnapshot");
-    expect(moviePrompt).not.toContain("viewResourceSnapshot");
-  });
-});
-
-describe("system prompt carries subtitle snapshot pointer (symmetric with raw pointer)", () => {
-  it("TV/movie prompts include the subtitle pointer when the run is subtitle-active with candidates", () => {
-    for (const build of [buildTvAnimeSystemPrompt, buildMovieSystemPrompt]) {
-      const prompt = build({ subtitle: true, subtitleCandidateCount: 12 });
-      expect(prompt).toContain("12");
-      expect(prompt).toContain("viewSubtitleSnapshot");
-      expect(prompt).toMatch(/字幕|subtitle/i);
-    }
-  });
-
-  it("no subtitle pointer when the flow is inactive or the snapshot is empty", () => {
-    // The skill INDEX may mention viewSubtitleSnapshot (it tells the agent when to
-    // read the subtitle section) — what must NOT render is the POINTER header.
-    expect(buildTvAnimeSystemPrompt({})).not.toContain("SUBTITLE SNAPSHOT");
-    expect(buildTvAnimeSystemPrompt({ subtitle: true, subtitleCandidateCount: 0 })).not.toContain(
-      "SUBTITLE SNAPSHOT",
-    );
+  it("omits both pointers when no candidates were prefetched", () => {
+    expect(buildTaskAgentContext("tv", {})).not.toMatch(/viewResourceSnapshot|SUBTITLE SNAPSHOT/);
   });
 });
 
@@ -254,11 +184,11 @@ describe("viewResourceSnapshot renders the Jev uncertainty flag", () => {
     expect(result.warnings?.some((w) => w.includes("没有逐条标 ⚠"))).toBe(true);
   });
 
-  it("decides on the rows the document shows, not on rows past the 120 cut", async () => {
-    // 200 rows; only rows 121-200 are doubted. The visible 120 are clean → no
+  it("decides on the rows the document shows, not on rows past the 60 cut", async () => {
+    // 200 rows; only rows 61-200 are doubted. The visible 60 are clean → no
     // suppression note, and no ⚠ either (none of the shown rows carries one).
     const titles = Array.from({ length: 200 }, (_, i) => `Candidate ${i + 1}`);
-    const scores = Object.fromEntries(titles.map((_, i) => [`c${i}`, i >= 120 ? 0.5 : 0.9]));
+    const scores = Object.fromEntries(titles.map((_, i) => [`c${i}`, i >= 60 ? 0.5 : 0.9]));
     const sandbox = await createTestSandbox(titles, "title", { scores });
     await sandbox.primeRawSnapshot("title");
     const doc = sandbox.viewResourceSnapshot().document;
@@ -284,22 +214,19 @@ describe("viewResourceSnapshot renders the Jev uncertainty flag", () => {
     expect(doc).not.toContain("相关度存疑");
   });
 
-  it("attaches the legend only when a flagged row survives the 120-row truncation", async () => {
+  it("picks higher-relevance rows beyond the original cutoff and explains visible flags", async () => {
     const titles = Array.from({ length: 121 }, (_, i) => `Candidate ${i + 1}`);
+    const scores = Object.fromEntries(titles.map((_, i) => [`c${i}`, i === 120 ? 0.99 : i < 59 ? 0.9 : 0.52]));
+    const ranked = await createTestSandbox(titles, "title", { scores });
+    await ranked.primeRawSnapshot("title");
+    const doc = ranked.viewResourceSnapshot().document;
+    expect(doc).toContain("[c120] Candidate 121");
+    expect(doc).not.toContain(JEV_UNCERTAIN_LEGEND);
 
-    // c120 is the 121st row — truncated away. Explaining a ⚠ that is nowhere in the
-    // document teaches the agent the flag means something other than what it sees.
-    const hidden = await createTestSandbox(titles, "title", { scores: { c120: 0.52 } });
-    await hidden.primeRawSnapshot("title");
-    const hiddenDoc = hidden.viewResourceSnapshot().document;
-    expect(hiddenDoc).not.toContain("相关度存疑");
-    expect(hiddenDoc).not.toContain(JEV_UNCERTAIN_LEGEND);
-
-    // c119 is the last visible row — the flag renders, so the legend must too.
-    const visible = await createTestSandbox(titles, "title", { scores: { c119: 0.52 } });
+    const visible = await createTestSandbox(titles.slice(0, 60), "title", { scores: { c59: 0.52 } });
     await visible.primeRawSnapshot("title");
     const visibleDoc = visible.viewResourceSnapshot().document;
-    expect(visibleDoc).toContain("[c119] Candidate 120 ⚠ 相关度存疑(0.52)\n");
+    expect(visibleDoc).toContain("[c59] Candidate 60 ⚠ 相关度存疑(0.52)");
     expect(visibleDoc).toContain(JEV_UNCERTAIN_LEGEND);
   });
 

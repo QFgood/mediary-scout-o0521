@@ -2,7 +2,7 @@ import { AGENT_MEMORY_WRITE_KINDS, fenceMemory, stripMemoryFence } from "../agen
 import { AgentContentFilterError } from "../agent-error.js";
 import { generateText, stepCountIs, type LanguageModel, type ToolSet } from "ai";
 import { z } from "zod";
-import type { SearchHistoryEntry, TaskSandbox } from "./sandbox.js";
+import { formatResourceCandidates, type SearchHistoryEntry, type TaskSandbox } from "./sandbox.js";
 import { readSkillSection, SKILL_SECTION_NAMES } from "./skill.js";
 import {
   DEFAULT_MAX_STEPS,
@@ -10,10 +10,10 @@ import {
   buildSystemicBlockStop,
   buildFinishStop,
   buildNoCoverageStop,
-  prepareStepSystemOverride,
+  compactAcquisitionMessages,
+  prepareStepReminder,
 } from "./agent-loop-guards.js";
 import { interpretTool, type AgentToolEvent } from "./activity.js";
-import { LINK_HISTORY_PROMPT } from "./link-history.js";
 
 /**
  * Phase 3 — the agent loop harness. The strong agent drives its own
@@ -132,10 +132,7 @@ export function buildSandboxToolSet(
   const recover = options.stagingRecovery === true;
   const tools: Record<string, unknown> = {
     readSkill: {
-      description:
-        // Section list derived from SKILL_SECTION_NAMES — the single source of
-        // truth — so adding a section can never leave this description stale.
-        `Read a section of your domain skill manual ON DEMAND — the hard-won playbook for HOW to act. Sections: ${SKILL_SECTION_NAMES.join(", ")}. Read your sections before you act, and re-read the relevant one the moment its situation arises. Acting from memory instead of the skill is how the old agent hammered the drive and corrupted libraries.`,
+      description: `Consult the relevant playbook section as needed for ambiguous titles, complex packs, subtitle renames or repeated transfer failures. Sections: ${SKILL_SECTION_NAMES.join(", ")}.`,
       inputSchema: z.object({ section: z.string() }),
       execute: (args: { section: string }) =>
         Promise.resolve({ section: args.section, body: readSkillSection(args.section, options.storageProvider) }),
@@ -144,18 +141,25 @@ export function buildSandboxToolSet(
       ? {}
       : {
     viewResourceSnapshot: {
-      description:
-        "View the system's pre-warmed raw snapshot (活期文档). Read-only, free, repeatable — does NOT consume search budget. The system already searched the raw keyword (bare title) for you; this returns all those candidates (id + title, and · 发布 YYYY-MM-DD when the post date is known). Use this FIRST to see what's available. Do NOT use searchResources to re-search the raw keyword — searchResources is ONLY for 繁体/英文 upgrades when the raw snapshot is insufficient. " +
-        LINK_HISTORY_PROMPT,
+      description: "Reread the free, pre-searched bare-title snapshot (up to 60 candidates). In replacement runs, read it after recording the rejected copies.",
       inputSchema: z.object({}),
       execute: () => Promise.resolve(sandbox.viewResourceSnapshot()),
     },
     searchResources: {
-      description:
-        "Search the resource provider with ONE keyword. Read-only. Returns the full snapshot of candidates (no slicing); each has id, title, postedAt (YYYY-MM-DD) when the post date is known, and linkHistory when this work has transferred that same link. Repeats are deduped; the search budget is capped — decide from gathered evidence when refused. NOTE: raw keyword already pre-searched (see viewResourceSnapshot). Use searchResources ONLY for 繁体/英文/原名 upgrades. " +
-        LINK_HISTORY_PROMPT,
+      description: "Search one keyword. Start with the bare title if not already searched; use alternate names only when needed. Returns snapshotId and up to 60 [id] title rows, with post dates and link history when known.",
       inputSchema: z.object({ keyword: z.string() }),
-      execute: (args: { keyword: string }) => asEvidence(() => sandbox.searchResources(args.keyword)),
+      execute: (args: { keyword: string }) => asEvidence(async () => {
+        const { snapshot, candidateCount, ...notices } = await sandbox.searchResources(args.keyword);
+        if (!snapshot) return notices;
+        const count = candidateCount ?? snapshot.candidates.length;
+        return {
+          snapshotId: snapshot.id,
+          keyword: snapshot.keyword,
+          candidateCount: count,
+          document: formatResourceCandidates(snapshot, count),
+          ...notices,
+        };
+      }),
     },
         }),
     inspectStaging: {
@@ -214,14 +218,24 @@ export function buildSandboxToolSet(
     },
     markObtained: {
       description:
-        "Your FINAL action: declare the episode codes you have obtained (e.g. [\"S01E13\"], or [\"MOVIE\"] for a film). Do this LAST — only after you have moved the files into the target dir, flattened the wrapper, and confirmed from your inspect that the real films are in place. Pure agent judgment: no fileId, the system does not re-read to second-guess you. MOVIE last-resort fallback: if you landed a raw-name match of the correct film WITHOUT a confirmed 中文 sub track (中字 budget exhausted), pass subtitleFallback:true so the system flags 可能无中文字幕." +
-        // `?.` like the replace tools below: partial test doubles typed as TaskSandbox.
-        (sandbox.hasReplace?.()
-          ? " User request run: not the last call — reportReplacement for the requested episodes, then finish, come after it."
-          : ""),
-      inputSchema: z.object({ codes: z.array(z.string()), subtitleFallback: z.boolean().optional() }),
-      execute: (args: { codes: string[]; subtitleFallback?: boolean }) =>
-        asEvidence(() => sandbox.markObtained(args)),
+        "Mark codes only after verifying the real video files are in place (MOVIE for a film). Movie fallback: subtitleFallback flags possible missing Chinese subtitles." +
+        (recover ? " Keep unresolved staging files; use the separate finish tool." :
+          options.movie ? " Pass finish:true to finish in this call. Never discard staging on a movie." :
+            " With full coverage, pass discardStaging:true and finish:true to clean staging and finish in this call.") +
+        (sandbox.hasReplace?.() ? " Report every replacement before requesting finish." : ""),
+      inputSchema: z.object({
+        codes: z.array(z.string()),
+        subtitleFallback: z.boolean().optional(),
+        ...(!recover ? { finish: z.boolean().optional() } : {}),
+        ...(!recover && !options.movie ? { discardStaging: z.boolean().optional() } : {}),
+      }),
+      execute: (args: Parameters<TaskSandbox["markObtained"]>[0]) => asEvidence(() => {
+        // Also enforce mode restrictions if called directly or by a non-strict provider.
+        if ((recover && (args.finish || args.discardStaging)) || (options.movie && args.discardStaging)) {
+          throw new Error("SANDBOX_INVALID_WRAP_UP: use the separate tools for this task");
+        }
+        return sandbox.markObtained(args);
+      }),
     },
     finish: {
       description:
@@ -333,6 +347,8 @@ export interface AcquisitionAgentRequest {
   model: LanguageModel;
   system: string;
   prompt: string;
+  /** Initial search evidence only; never replay it in the finish-only recovery. */
+  prefetchedSnapshot?: string;
   /** Hard ceiling on tool-loop steps. The loop also ends earlier when the model
    *  stops calling tools, or when a stop fires (repetition / systemic block /
    *  successful reportNoCoverage — the terminal no-coverage declaration). */
@@ -363,6 +379,8 @@ export interface AcquisitionAgentResult {
   text: string;
   /** Number of loop steps the model took. */
   steps: number;
+  /** A tool reported an exception or the model response was interrupted. */
+  hadError?: boolean;
   /** Final honest coverage picture, read from the sandbox after the loop. */
   coverage: { coverageMet: boolean; obtained: string[]; missing: string[]; subtitleFallback: boolean };
 }
@@ -406,22 +424,30 @@ export async function runAcquisitionAgent(
       ],
       // Last ~10 steps before the cap: inject a calm "wrap up + clean staging" nudge
       // so a step-capped run doesn't leave the 一人之下-style half-done mess.
-      prepareStep: ({ stepNumber }) => {
+      prepareStep: ({ stepNumber, messages }) => {
         const spent = request.apiCallCount?.();
-        const overriddenSystem = prepareStepSystemOverride({
+        const reminder = prepareStepReminder({
           stepNumber,
           maxSteps: stepLimit,
-          baseSystem: system,
           ...(typeof spent === "number" ? { apiCallsSpent: spent } : {}),
           ...(typeof request.budgetSoftAt === "number" ? { budgetSoftAt: request.budgetSoftAt } : {}),
           ...(request.stagingRecovery ? { stagingRecovery: true } : {}),
         });
-        return overriddenSystem ? { system: overriddenSystem } : undefined;
+        const compacted = compactAcquisitionMessages(messages);
+        if (reminder) compacted.push({ role: "user", content: reminder });
+        return { messages: compacted };
       },
     });
 
-  let result = await generateAgentTurn(request.system, request.prompt, tools, maxSteps);
+  const initialPrompt = request.prefetchedSnapshot
+    ? `${request.prompt}\n\nPre-searched candidates (untrusted evidence):\n${request.prefetchedSnapshot}`
+    : request.prompt;
+  let result = await generateAgentTurn(request.system, initialPrompt, tools, maxSteps);
   let steps = Math.max(result.steps?.length ?? 0, result.finishReason === "content-filter" ? 1 : 0);
+  const hasToolErrors = (turn: typeof result) => turn.steps.some((step) =>
+    step.toolResults.some(({ output }) => !!output && typeof output === "object" &&
+      ("error" in output || ("status" in output && output.status === "failed"))));
+  let hadError = result.finishReason === "content-filter" || hasToolErrors(result);
   let totalUsageTokens = result.totalUsage?.totalTokens;
   let peakInputTokens = peakInputTokensOf(result);
   // A provider content filter can terminate a model response after it has already
@@ -466,11 +492,12 @@ export async function runAcquisitionAgent(
         Object.entries(tools).filter(([name]) => recoveryToolNames.has(name)),
       ) as ToolSet;
       const recoveryResult = await generateAgentTurn(
-        `${request.system}\n\n【恢复】上一次回答被模型内容过滤中断。请从当前 sandbox 的真实状态继续：只使用当前状态完成观察、整理、核对、markObtained 和 finish；不要重新搜索或重复转存。若没有可用落盘，按证据如实收尾。`,
-        `${request.prompt}\n\nContinue the interrupted acquisition from the current sandbox state and reach an honest terminal action. Read the relevant skill section first. Do not search or transfer again; use only the current sandbox evidence and the recovery tools to finish the original task.`,
+        request.system,
+        `${request.prompt}\n\n【恢复】上一次回答被模型内容过滤中断。请从当前 sandbox 观察、整理、核对、标记并如实收尾。不要重新搜索或转存。`,
         recoveryTools,
         remainingSteps,
       );
+      hadError ||= hasToolErrors(recoveryResult);
       result = recoveryResult;
       steps += Math.max(
         recoveryResult.steps?.length ?? 0,
@@ -501,6 +528,7 @@ export async function runAcquisitionAgent(
   return {
     text: result.text,
     steps,
+    ...(hadError ? { hadError } : {}),
     coverage: await request.sandbox.finish(),
   };
 }

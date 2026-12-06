@@ -64,7 +64,14 @@ function lastToolOutput(prompt: unknown, toolName: string): any {
     const message = messages[m]!;
     if (message.role !== "tool" || !Array.isArray(message.content)) continue;
     for (const part of message.content as Array<{ type: string; toolName?: string; output?: { value?: unknown } }>) {
-      if (part.type === "tool-result" && part.toolName === toolName) return part.output?.value;
+      if (part.type !== "tool-result" || part.toolName !== toolName) continue;
+      const value = part.output?.value;
+      if (toolName === "searchResources" && typeof (value as { document?: unknown })?.document === "string") {
+        const result = value as { snapshotId: string; document: string };
+        const candidates = [...result.document.matchAll(/^\[([^\]]+)\] (.+)$/gm)].map(([, id, title]) => ({ id, title }));
+        return { ...result, snapshot: { id: result.snapshotId, candidates } };
+      }
+      return value;
     }
   }
   return undefined;
@@ -407,12 +414,13 @@ describe("runQueuedReplaceRequest", () => {
 
     let system = "";
     let statusDuringRun = "";
+    let chosenCandidateId = "";
     let i = 0;
     const model = new MockLanguageModelV3({
       doGenerate: async (options) => {
         i += 1;
         if (i === 1) {
-          system = JSON.stringify(options.prompt.find((m) => m.role === "system") ?? "");
+          system = JSON.stringify(options.prompt.find((m) => m.role === "user") ?? "");
           statusDuringRun = (await repository.listUserMessages(WORK))[0]!.status;
           return tool("inspectTargetDir", { season: 1 }, i);
         }
@@ -423,13 +431,13 @@ describe("runQueuedReplaceRequest", () => {
         if (i === 5) {
           const search = lastToolOutput(options.prompt, "searchResources");
           const alias = (search.snapshot.candidates as Array<{ id: string; title: string }>).find((c) => c.title === NEW_TITLE)!.id;
-          return tool("transferCandidate", { snapshotId: search.snapshot.id, candidateId: alias }, i);
+          chosenCandidateId = alias;
+          return tool("transferCandidate", { snapshotId: search.snapshot.id, candidateId: chosenCandidateId }, i);
         }
         if (i === 6) return tool("moveToSeason", { moves: [{ season: 1, fileIds: ["new01"] }] }, i);
         if (i === 7) return tool("markObtained", { codes: ["S01E01"] }, i);
         if (i === 8) {
-          const search = lastToolOutput(options.prompt, "searchResources");
-          const alias = (search.snapshot.candidates as Array<{ id: string; title: string }>)[0]!.id;
+          const alias = chosenCandidateId;
           return tool(
             "reportReplacement",
             { results: [{ episode: "S01E01", outcome: "replaced", candidateId: alias, fileIds: ["new01"], note: "新版" }, { episode: "S01E02", outcome: "not_found", note: "没找到别的版本" }] },
@@ -651,7 +659,7 @@ describe("runQueuedReplaceRequest", () => {
       doGenerate: async (options) => {
         i += 1;
         if (i === 1) {
-          system = JSON.stringify(options.prompt.find((m) => m.role === "system") ?? "");
+          system = JSON.stringify(options.prompt.find((m) => m.role === "user") ?? "");
           return tool("reportReplacement", { results: [{ episode: "S01E02", outcome: "not_found", note: "还是没有" }] }, i);
         }
         return text("done");
@@ -713,6 +721,7 @@ describe("runQueuedReplaceRequest", () => {
     await repository.createUserMessage({ ...work, body: "这是假片", episodeTags: [], now: NOW });
     await queueReplaceRequest({ repository, work, now: fixedNow, createWorkflowRunId: () => "run_rr_movie" });
 
+    let chosenCandidateId = "";
     let i = 0;
     const model = new MockLanguageModelV3({
       doGenerate: async (options) => {
@@ -721,12 +730,12 @@ describe("runQueuedReplaceRequest", () => {
         if (i === 2) return tool("searchResources", { keyword: "Film" }, i);
         if (i === 3) {
           const search = lastToolOutput(options.prompt, "searchResources");
-          return tool("transferCandidate", { snapshotId: search.snapshot.id, candidateId: search.snapshot.candidates[0].id }, i);
+          chosenCandidateId = search.snapshot.candidates[0].id;
+          return tool("transferCandidate", { snapshotId: search.snapshot.id, candidateId: chosenCandidateId }, i);
         }
         if (i === 4) return tool("markObtained", { codes: ["MOVIE"] }, i);
         if (i === 5) {
-          const search = lastToolOutput(options.prompt, "searchResources");
-          return tool("reportReplacement", { results: [{ episode: "MOVIE", outcome: "replaced", candidateId: search.snapshot.candidates[0].id, fileIds: ["newfilm"], note: "正版" }] }, i);
+          return tool("reportReplacement", { results: [{ episode: "MOVIE", outcome: "replaced", candidateId: chosenCandidateId, fileIds: ["newfilm"], note: "正版" }] }, i);
         }
         return text("done");
       },
@@ -974,6 +983,7 @@ describe("runQueuedReplaceRequest", () => {
     const message = await repository.createUserMessage({ ...WORK, body: "1 集发蓝", episodeTags: ["S01E01"], now: NOW });
     await queueReplaceRequest({ repository, work: WORK, now: fixedNow, createWorkflowRunId: () => "run_rr_deleted_new" });
     let reportOutput: any;
+    let chosenCandidateId = "";
     let i = 0;
     const model = new MockLanguageModelV3({
       doGenerate: async (options) => {
@@ -982,15 +992,15 @@ describe("runQueuedReplaceRequest", () => {
         if (i === 2) return tool("searchResources", { keyword: "Show 01" }, i);
         if (i === 3) {
           const search = lastToolOutput(options.prompt, "searchResources");
-          return tool("transferCandidate", { snapshotId: search.snapshot.id, candidateId: search.snapshot.candidates[0].id }, i);
+          chosenCandidateId = search.snapshot.candidates[0].id;
+          return tool("transferCandidate", { snapshotId: search.snapshot.id, candidateId: chosenCandidateId }, i);
         }
         if (i === 4) return tool("moveToSeason", { moves: [{ season: 1, fileIds: ["new01"] }] }, i);
         // The new file is deleted again before the report.
         if (i === 5) return tool("deleteFiles", { directory: "season", season: 1, fileIds: ["new01"] }, i);
         if (i === 6) return tool("markObtained", { codes: ["S01E01"] }, i);
         if (i === 7) {
-          const search = lastToolOutput(options.prompt, "searchResources");
-          return tool("reportReplacement", { results: [{ episode: "S01E01", outcome: "replaced", candidateId: search.snapshot.candidates[0].id, fileIds: ["new01"], note: "新版" }] }, i);
+          return tool("reportReplacement", { results: [{ episode: "S01E01", outcome: "replaced", candidateId: chosenCandidateId, fileIds: ["new01"], note: "新版" }] }, i);
         }
         if (i === 8) reportOutput = lastToolOutput(options.prompt, "reportReplacement");
         return text("done");
@@ -1105,7 +1115,7 @@ describe("runQueuedReplaceRequest — scope, metadata and bookkeeping", () => {
       doGenerate: async (options) => {
         i += 1;
         if (i === 1) {
-          system = JSON.stringify(options.prompt.find((m) => m.role === "system") ?? "");
+          system = JSON.stringify(options.prompt.find((m) => m.role === "user") ?? "");
           seen.prompt = "x";
           return tool("reportReplacement", { results: [{ episode: "S01E01", outcome: "not_found", note: "没找到" }] }, i);
         }
@@ -1201,6 +1211,7 @@ describe("runQueuedReplaceRequest — scope, metadata and bookkeeping", () => {
       calls += 1;
       throw new Error("db hiccup");
     };
+    let chosenCandidateId = "";
     let i = 0;
     const model = new MockLanguageModelV3({
       doGenerate: async (options) => {
@@ -1210,13 +1221,13 @@ describe("runQueuedReplaceRequest — scope, metadata and bookkeeping", () => {
         if (i === 3) {
           const search = lastToolOutput(options.prompt, "searchResources");
           const alias = (search.snapshot.candidates as Array<{ id: string; title: string }>).find((c) => c.title === NEW_TITLE)!.id;
-          return tool("transferCandidate", { snapshotId: search.snapshot.id, candidateId: alias }, i);
+          chosenCandidateId = alias;
+          return tool("transferCandidate", { snapshotId: search.snapshot.id, candidateId: chosenCandidateId }, i);
         }
         if (i === 4) return tool("moveToSeason", { moves: [{ season: 1, fileIds: ["new01"] }] }, i);
         if (i === 5) return tool("markObtained", { codes: ["S01E01"] }, i);
         if (i === 6) {
-          const search = lastToolOutput(options.prompt, "searchResources");
-          const alias = (search.snapshot.candidates as Array<{ id: string; title: string }>)[0]!.id;
+          const alias = chosenCandidateId;
           return tool("reportReplacement", { results: [{ episode: "S01E01", outcome: "replaced", candidateId: alias, fileIds: ["new01"], note: "新版" }] }, i);
         }
         if (i === 7) return tool("finish", {}, i);
@@ -1818,7 +1829,7 @@ describe("replace_request crash recovery", () => {
       doGenerate: async (options) => {
         i += 1;
         if (i === 1) {
-          system = JSON.stringify(options.prompt.find((m) => m.role === "system") ?? "");
+          system = JSON.stringify(options.prompt.find((m) => m.role === "user") ?? "");
           return tool("reportReplacement", { results: [{ episode: "S01E01", outcome: "not_found", note: "没找到" }] }, i);
         }
         return text("done");
