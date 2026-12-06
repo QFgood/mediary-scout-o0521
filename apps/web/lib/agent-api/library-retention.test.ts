@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  backfillLibraryCompletions, backfillMediaCompletion, cleanupSavedQuarkMedia, mediaCompletedAt, mediaCleanupSchedule,
+  backfillLibraryCompletions, backfillMediaCompletion, cleanupQuarkWork, cleanupSavedQuarkMedia, mediaCompletedAt, mediaCleanupSchedule,
+  QuarkStorageExecutor, type QuarkCookieClient,
   seasonReleaseStatus, tmdbMediaIdentity, trackedSeasonProgress, workReleaseStatus,
   type PersistWorkflowRunSnapshotInput, type StorageExecutor,
 } from "@media-track/workflow";
@@ -100,6 +101,8 @@ describe("single-work actions and retention", () => {
           { providerFileId: "owned", path: "saved.mkv", sizeBytes: 100 },
           { providerFileId: "other", path: "personal.mkv", sizeBytes: 200 },
         ]),
+        getDirectoryLocation: vi.fn().mockResolvedValue({ name: "Season 01", parentId: "ROOT" }),
+        removeDirectory: vi.fn().mockResolvedValue({ removed: false }),
         deleteFiles: vi.fn<StorageExecutor["deleteFiles"]>(async ({ fileIds }) => ({ deleted: fileIds })),
       };
       const shared = { repository, scope, storage, days: 30, protectedDirectories: new Set(["ROOT", "0"]) };
@@ -135,6 +138,8 @@ describe("single-work actions and retention", () => {
         listTree: vi.fn<StorageExecutor["listTree"]>().mockResolvedValue([
           { providerFileId: "owned", path: "episode.mkv", sizeBytes: 100 },
         ]),
+        getDirectoryLocation: vi.fn().mockResolvedValue({ name: "Season 01", parentId: "ROOT" }),
+        removeDirectory: vi.fn().mockResolvedValue({ removed: false }),
         deleteFiles: vi.fn<StorageExecutor["deleteFiles"]>(async ({ fileIds }) => ({ deleted: fileIds })),
       };
       const settings = { enabled: true, autoCleanupDays: 30 };
@@ -269,4 +274,78 @@ describe("single-work actions and retention", () => {
     expect(mediaCompletedAt([state], [], due)).toBeNull();
   });
 
+});
+
+describe("Quark retention directory cleanup", () => {
+  it.each([
+    { type: "movie", extra: "none" },
+    { type: "movie", extra: "file" },
+    { type: "movie", extra: "folder" },
+    { type: "tv", extra: "none" },
+    { type: "tv", extra: "file" },
+    { type: "tv", extra: "folder" },
+    { type: "anime", extra: "none" },
+    { type: "anime", extra: "protected parent" },
+  ] as const)("cleans $type with $extra remaining", async ({ type, extra }) => {
+    const repository = createSqliteWorkflowRepository({ path: ":memory:" });
+    try {
+      const movie = type === "movie";
+      const tracking = work(42, { movie, obtained: true, owned: true });
+      tracking.title.type = type;
+      if (type === "anime") {
+        tracking.title.tmdbId = null;
+        tracking.title.anilistId = 42;
+        tracking.title.anilistStatus = "FINISHED";
+      }
+      const category = movie ? "Movies" : type === "anime" ? "Anime" : "TV";
+      const folderName = movie ? "阿凡达：水之道 (2022) {tmdb-42}"
+        : type === "anime" ? "动画 (2026) {anilist-42}" : "剧集 (2026) {tmdb-42}";
+      const workDir = movie ? "target" : "work-dir";
+      const items = new Map<string, { fid: string; file_name: string; dir: boolean; pdir_fid: string }>();
+      const add = (fid: string, file_name: string, pdir_fid: string, dir = true) =>
+        items.set(fid, { fid, file_name, pdir_fid, dir });
+      add("ROOT", "Mediary Scout", "0");
+      for (const name of ["Movies", "TV", "Anime"]) add(name, name, "ROOT");
+      add(workDir, folderName, category);
+      if (!movie) add("target", "Season 01", workDir);
+      add("owned", "saved.mkv", "target", false);
+      if (extra === "file") add("personal", "personal.txt", workDir, false);
+      if (extra === "folder") add("personal", "Other empty folder", workDir);
+      const protectedDirectories = new Set(["0", "ROOT", "Movies", "TV", "Anime"]);
+      if (extra === "protected parent") protectedDirectories.add(workDir);
+
+      const deleteFiles = vi.fn(async (ids: string[]) => {
+        for (const id of ids) items.delete(id);
+      });
+      const client = {
+        deleteFiles,
+        listItems: async ({ directoryId }: { directoryId: string }) =>
+          [...items.values()].filter(({ pdir_fid }) => pdir_fid === directoryId),
+        getFileInfo: async (id: string) => items.get(id)!,
+      } as unknown as QuarkCookieClient;
+      const storage = new QuarkStorageExecutor({ client, writeScopeDirectoryIds: ["ROOT", "Movies", "TV", "Anime"] });
+      const remove = vi.spyOn(storage, "removeDirectory");
+      await repository.saveWorkflowRunSnapshot(tracking);
+      const context = { repository, scope, storage, now: due, protectedDirectories };
+      if (movie) {
+        expect(await cleanupSavedQuarkMedia({ ...context, days: 30 })).toEqual([tracking.title.title]);
+      } else {
+        expect(await cleanupQuarkWork({ ...context, titleId: tracking.title.id }))
+          .toMatchObject({ status: "cleaned", deletedFiles: 1 });
+      }
+      expect(await repository.listTrackedSeasonStates(scope)).toEqual([]);
+      expect(items.has("owned")).toBe(false);
+      expect(items.has(workDir)).toBe(extra !== "none");
+      if (!movie) expect(items.has("target")).toBe(false);
+      if (extra === "file" || extra === "folder") expect(items.has("personal")).toBe(true);
+      expect(deleteFiles.mock.calls[0]).toEqual([["owned"]]);
+      if (!movie && extra === "none") expect(deleteFiles.mock.calls).toEqual([[["owned"]], [["target"]], [[workDir]]]);
+      for (const id of protectedDirectories) {
+        expect(remove.mock.calls.some(([directoryId]) => directoryId === id)).toBe(false);
+        if (id !== "0") expect(items.has(id)).toBe(true);
+      }
+    } finally {
+      repository.close();
+    }
+  });
 });

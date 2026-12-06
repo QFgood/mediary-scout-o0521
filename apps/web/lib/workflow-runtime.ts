@@ -61,6 +61,8 @@ import {
   sendPushNotifications,
   cleanupSavedQuarkMedia,
   cleanupQuarkWork,
+  QuarkCookieClient,
+  QuarkStorageExecutor,
   backfillLibraryCompletions,
   readAutoCleanupSettings,
   createPostgresWorkflowRepositorySync,
@@ -2000,7 +2002,7 @@ async function resolveQuarkCleanup(accountId: string, storageId: string) {
   const scopeCids = [creds.rootCid, creds.moviesCid, creds.tvCid, creds.animeCid]
     .filter((id): id is string => Boolean(id));
   return {
-    storage: createExecutorForBrand({ provider: "quark", cookie: creds.cookie, scopeCids, env: process.env }),
+    storage: new QuarkStorageExecutor({ client: new QuarkCookieClient({ cookie: creds.cookie }), writeScopeDirectoryIds: scopeCids }),
     scope: { accountId, connectedStorageId: storageId },
     protectedDirectories: new Set([...scopeCids, "0"]),
   };
