@@ -33,7 +33,11 @@ export async function handleLibraryAction(request: NextRequest, id: string, acti
   }
   if (action === "cleanup") {
     try {
-      const result = await cleanupLibraryWork(accountId, state.connectedStorageId, state.title.id);
+      // A root season tracked before series linking has no metadataOrigin yet.
+      const result = id === state.season.id && state.title.source === "anilist" &&
+          state.title.tmdbId === null && state.title.type !== "movie"
+        ? await cleanupLibraryWork(accountId, state.connectedStorageId, state.title.id, state.season.seasonNumber)
+        : await cleanupLibraryWork(accountId, state.connectedStorageId, state.title.id);
       if (result.status === "cleaned") return NextResponse.json(result);
       const error = result.status === "busy" ? "作品正在处理，请稍后再清理。"
         : result.status === "unverified" ? "缺少可核验的夸克文件记录，作品已保留。"

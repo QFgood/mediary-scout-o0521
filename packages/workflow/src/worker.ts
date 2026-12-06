@@ -153,9 +153,10 @@ export async function resolveWorkerDeps(
 export type SeasonMetadataSync = (input: {
   tmdbId: number | null;
   anilistId?: number;
+  metadataOrigin?: NonNullable<TrackedSeason["metadataOrigin"]>;
   accountId?: string;
   seasonNumber: number;
-}) => Promise<{ latestAiredEpisode: number; totalEpisodes: number; title?: MediaTitle } | null>;
+}) => Promise<{ latestAiredEpisode: number; totalEpisodes: number; title?: MediaTitle; metadataOrigin?: NonNullable<TrackedSeason["metadataOrigin"]> } | null>;
 
 /**
  * §7: per-account worker context. After a run is claimed, the worker resolves the
@@ -764,12 +765,15 @@ async function patrolTrackedState(args: {
     let season = state.season;
     let episodes = state.episodes;
     const priorTitle = state.title;
+    const nativeOrigin = state.title.tmdbId === null ? season.metadataOrigin : undefined;
+    const anilistId = nativeOrigin?.anilistId ?? state.title.anilistId;
     if (input.syncSeasonMetadata) {
       try {
         const meta = await input.syncSeasonMetadata({
           tmdbId: state.title.tmdbId,
           accountId: state.accountId,
-          ...(state.title.anilistId !== undefined ? { anilistId: state.title.anilistId } : {}),
+          ...(anilistId !== undefined ? { anilistId } : {}),
+          ...(nativeOrigin ? { metadataOrigin: nativeOrigin } : {}),
           seasonNumber: state.season.seasonNumber,
         });
         if (meta) {
@@ -779,7 +783,7 @@ async function patrolTrackedState(args: {
             latestAiredEpisode: meta.latestAiredEpisode,
             totalEpisodes: meta.totalEpisodes,
           });
-          season = state.title.source === "anilist" ? { ...synced.season, latestAiredSource: "metadata" } : synced.season;
+          season = state.title.source === "anilist" ? { ...synced.season, latestAiredSource: "metadata", ...(meta.metadataOrigin ? { metadataOrigin: meta.metadataOrigin } : {}) } : synced.season;
           episodes = synced.episodes;
           if (meta.title?.id === state.title.id) state = { ...state, title: meta.title };
         }
@@ -793,6 +797,7 @@ async function patrolTrackedState(args: {
     if (state.title.source === "anilist" && (!episodes.length || season.latestAiredEpisode === 0)) return null;
     if (state.season.status === "completed" && season.totalEpisodes === state.season.totalEpisodes &&
         JSON.stringify(state.title.finalSeasonEpisodes) === JSON.stringify(priorTitle.finalSeasonEpisodes) &&
+        season.metadataOrigin?.status === state.season.metadataOrigin?.status &&
         state.title.anilistStatus === priorTitle.anilistStatus && state.title.tmdbStatus === priorTitle.tmdbStatus &&
         state.title.releaseDate === priorTitle.releaseDate &&
         JSON.stringify(state.title.seasonAirDates) === JSON.stringify(priorTitle.seasonAirDates)) return null;

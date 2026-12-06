@@ -122,4 +122,27 @@ describe("POST /api/library/:id/cleanup", () => {
     expect((await POST(request(), params)).status).toBe(403);
     expect(cleanupLibraryWork).not.toHaveBeenCalled();
   });
+
+  it("scopes a pre-link AniList root season cleanup to that season", async () => {
+    const repository = createSqliteWorkflowRepository({ path: ":memory:" });
+    try {
+      const titleId = "anilist_anime_128712";
+      const target = { ...season, id: `${titleId}_s1`, mediaTitleId: titleId, seasonNumber: 1 };
+      await repository.saveWorkflowRunSnapshot({
+        ...scope, season: target,
+        title: { id: titleId, source: "anilist", anilistId: 128712, tmdbId: null, title: "侦探已死",
+          originalTitle: "", type: "anime", year: 2021, aliases: [] },
+        workflowRun: { id: "legacy", kind: "type2_init", trackedSeasonId: target.id, status: "succeeded",
+          startedAt: date, finishedAt: date, auditEvents: [] },
+        episodes: [], notifications: [], decisions: [], resourceSnapshots: [], transferAttempts: [],
+      });
+      vi.mocked(agentApiGuard).mockResolvedValue({ accountId: scope.accountId });
+      vi.mocked(getWorkflowRepository).mockReturnValue(repository);
+      vi.mocked(cleanupLibraryWork).mockClear().mockResolvedValue({ status: "cleaned", title: "侦探已死",
+        completedAt: null, cleanedAt: date, deletedFiles: 0, removedSeasons: 1 });
+      const response = await POST(request(), { params: Promise.resolve({ id: target.id }) });
+      expect(response.status).toBe(200);
+      expect(cleanupLibraryWork).toHaveBeenCalledExactlyOnceWith(scope.accountId, scope.connectedStorageId, titleId, 1);
+    } finally { repository.close(); }
+  });
 });

@@ -5,6 +5,7 @@ export interface AcquireInput {
   query?: string;
   type?: "tv" | "movie" | null;
   season?: number | null;
+  seasons?: number[] | "all";
   storageId?: string | null;
   tmdbId?: number | null;
   anilistId?: number | null;
@@ -40,7 +41,7 @@ export async function acquireMedia(input: AcquireInput, accountId: string): Prom
       }
       return { status: "reserved", message: "已预定，播出后会自动尝试获取。" };
     }
-    return queueCandidate(candidateId, input.storageId, accountId);
+    return queueCandidate(candidateId, input.storageId, accountId, input.seasons);
   }
   if (input.tmdbId) {
     return queueByTmdbId(input.tmdbId, input.type ?? "tv", input.season, input.storageId, accountId);
@@ -134,8 +135,10 @@ async function queueCandidate(
   candidateId: string,
   storageId: string | null | undefined,
   accountId: string,
+  seasons?: number[] | "all",
 ): Promise<AcquireResult> {
-  const result = await queueCandidateTracking(candidateId, storageId, accountId);
+  const result = seasons === undefined ? await queueCandidateTracking(candidateId, storageId, accountId)
+    : await queueCandidateTracking(candidateId, storageId, accountId, seasons);
   if (result.status === "unsupported") {
     return { status: "unsupported", message: result.message ?? "不支持的获取目标。" };
   }

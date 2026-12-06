@@ -3,9 +3,10 @@
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
-export function ManualCleanupButton({ target, basePath }: {
+export function ManualCleanupButton({ target, basePath, seasonNumber }: {
   target: { id: string; storageId: string | null };
   basePath: string;
+  seasonNumber?: number;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const submitting = useRef(false);
@@ -41,11 +42,12 @@ export function ManualCleanupButton({ target, basePath }: {
     <button type="button" className="ghost-button danger" disabled={busy} onClick={() => {
       setError("");
       dialog.current?.showModal();
-    }}>手动清理</button>
+    }}>{seasonNumber === undefined ? "手动清理" : `清理第 ${seasonNumber} 季`}</button>
     <dialog ref={dialog} className="error-report-dialog" aria-label="确认手动清理" style={{ background: "#000", color: "#fff" }}
       onCancel={(event) => { if (busy) event.preventDefault(); }}>
       <h2>确认手动清理？</h2>
-      <p>清理巡影记录的夸克网盘文件，并将该作品移出媒体库。此操作无法撤销。</p>
+      <p>{seasonNumber === undefined ? "清理巡影记录的夸克网盘文件，并将该作品移出媒体库。此操作无法撤销。"
+        : `清理第 ${seasonNumber} 季的夸克网盘文件，并将该季移出媒体库。此操作无法撤销。`}</p>
       {error && <p role="alert">{error}</p>}
       <div className="hub-actions">
         <button type="button" className="ghost-button" disabled={busy} onClick={() => dialog.current?.close()}>取消</button>

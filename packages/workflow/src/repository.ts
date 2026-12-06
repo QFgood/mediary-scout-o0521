@@ -1559,7 +1559,14 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     }
 
     if (cleanup) {
-      this.savedMedia.delete(JSON.stringify([work.accountId, scope.connectedStorageId, work.titleKey]));
+      const mediaKey = JSON.stringify([work.accountId, scope.connectedStorageId, work.titleKey]);
+      if (seasonNumber === undefined) this.savedMedia.delete(mediaKey);
+      else {
+        const receipts = this.savedMedia.get(mediaKey);
+        for (const [id, receipt] of receipts ?? []) {
+          if (receipt.seasonNumber === seasonNumber) receipts?.delete(id);
+        }
+      }
       const history = this.mediaHistory.get(work.accountId) ?? new Map<string, MediaSaveHistory>();
       for (const identity of cleanup.lastSavedAt ? mediaIdentities(states) : []) {
         const key = JSON.stringify([identity.source, identity.externalId]);

@@ -208,7 +208,8 @@ export async function queueSeriesInitialization(input: {
     storageDirectoryId: "",
     totalEpisodes: firstSeason.totalEpisodes,
     latestAiredEpisode: firstSeason.latestAiredEpisode,
-    latestAiredSource: "metadata",
+    latestAiredSource: firstSeason.latestAiredSource ?? "metadata",
+    ...(firstSeason.metadataOrigin ? { metadataOrigin: firstSeason.metadataOrigin } : {}),
   };
 
   const reservation = await input.repository.reserveWorkflowRun({

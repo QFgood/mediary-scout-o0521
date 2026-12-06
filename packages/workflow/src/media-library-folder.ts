@@ -44,8 +44,8 @@ export function legacyMediaLibraryFolderName(input: {
 
 /**
  * Find-or-create the title root under a category parent.
- * Prefer the new `{tmdb-N}` name; if only the legacy `Title (Year)` exists, reuse it
- * (do not auto-rename this round).
+ * Reuse an existing root by its preferred name or unambiguous AniList ID.
+ * TMDB titles also support the legacy `Title (Year)` name.
  */
 export async function ensureMediaLibraryDirectory(input: {
   executor: Pick<StorageExecutor, "createDirectory" | "listChildDirectories">;
@@ -72,6 +72,11 @@ export async function ensureMediaLibraryDirectory(input: {
   // those exact old names rather than creating a second library directory.
   const hitRaw = children.find((child) => child.name === rawPreferred);
   if (hitRaw) return hitRaw.id;
+  if (input.tmdbId === null) {
+    const suffix = ` {anilist-${input.anilistId}}`;
+    const matches = children.filter(({ name }) => name.trim().endsWith(suffix));
+    if (matches.length === 1) return matches[0]!.id;
+  }
   // A native entry must not adopt an untagged series folder: it may contain other seasons.
   const hitLegacy = input.tmdbId === null ? undefined : children.find((child) => child.name === legacy || child.name === safeLegacy);
   if (hitLegacy) return hitLegacy.id;

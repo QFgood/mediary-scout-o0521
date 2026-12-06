@@ -5,7 +5,8 @@ import Link from "next/link";
 import { TriangleAlert } from "lucide-react";
 import { mediaHref } from "@media-track/workflow/scope";
 import { getAniListSearchView } from "../lib/anilist/search";
-import type { AniListMetadata } from "../lib/anilist/mapper";
+import { isAniListSeriesFormat, type AniListMetadata } from "../lib/anilist/mapper";
+import { AniListSeasonPicker } from "./anilist-season-picker";
 import { getAniListAcquisitionTarget } from "../lib/anilist/task";
 import { metadataSearchHref } from "../lib/metadata/types";
 import { getActiveWorkspaceScope, getWorkflowRepository } from "../lib/workflow-runtime";
@@ -41,7 +42,7 @@ export async function AniListResults({ query, selectedId, basePath, storageId, a
   return (
     <section className="search-results" aria-label="AniList 搜索结果">
       <div className="section-heading"><div><h2>结果</h2><p>{view.candidates.length} 个候选 · 来自 AniList</p></div></div>
-      <p className="panel-note">每个条目代表 AniList 收录的独立作品或续作；播出季度不等于「第几季」。</p>
+      <p className="panel-note">主线动画可按 AniList 前后作关系选择季度。</p>
       {Boolean(view.resolvedQueries?.length) && <p className="panel-note">已按作品原名补充搜索 AniList：{view.resolvedQueries!.join("、")}</p>}
       {view.nameLookupUnavailable && <p className="panel-note">中文名称辅助查询暂未完成，可重试或直接输入日文、英文或罗马字名称。</p>}
       {view.candidates.length ? (
@@ -80,6 +81,8 @@ export async function AniListCandidateCard({ media, storageId, lastSavedAt = nul
             <p>{media.year ?? "年份未知"} · {media.format ?? "动漫"} · AniList</p></div>
           <div className="candidate-actions">
             {compatibility.supported && active ? <><AcquiringPoller /><AcquireProgressBadge tmdbId={address!.tmdbId} anilistId={address!.anilistId} seasonNumber={compatibility.target.season.seasonNumber} storageId={storageId} /></>
+              : compatibility.supported && compatibility.mode === "native" && isAniListSeriesFormat(media.format) && !isDemoMode()
+                ? <AniListSeasonPicker anilistId={media.anilistId} storageId={storageId} reserve={unreleased} />
               : compatibility.supported && unreleased && !isDemoMode() ? <RequestTrackButton candidateId={`anilist_anime_${media.anilistId}`} anilistId={media.anilistId} storageId={storageId} actionState={state ? "reserved" : "can_reserve"} label={state ? "已预定" : "预定"} />
               : compatibility.supported && state ? <Link className="primary-button" href={detailHref}>查看获取状态</Link>
               : compatibility.supported && !isDemoMode() ? <RequestTrackButton candidateId={`anilist_anime_${media.anilistId}`} {...(address!.tmdbId === null ? { anilistId: address!.anilistId } : { tmdbId: address!.tmdbId })} storageId={storageId} />

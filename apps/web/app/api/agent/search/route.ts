@@ -46,6 +46,7 @@ export async function GET(request: NextRequest) {
           overview: media.overview,
           posterUrl: media.posterUrl,
           episodeCount: media.episodeCount,
+          ...(media.format ? { format: media.format } : {}),
           reserve: media.status === "NOT_YET_RELEASED" ||
             (media.mediaType === "movie" && isMovieUnreleased(media.releaseDate, now, media.status ?? undefined)),
         }))),

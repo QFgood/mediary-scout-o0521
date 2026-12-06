@@ -44,6 +44,7 @@ export interface RunAcquisitionV2WorkflowRequest {
   model: LanguageModel;
   workflowRunId: string;
   title: { name: string; year: number; aliases: string[]; tmdbId: number | null; anilistId?: number };
+  searchTitle?: { name: string; aliases: string[]; year: number | null };
   /** Library category parent (Movies/TV/Anime), chosen by title.type upstream. */
   categoryParentId: string;
   seasons: V2WorkflowSeason[];
@@ -197,9 +198,9 @@ export async function runAcquisitionV2Workflow(
     workflowRunId: request.workflowRunId,
     target: {
       kind: "tv",
-      title: request.title.name,
-      aliases: request.title.aliases,
-      year: request.title.year,
+      title: request.searchTitle?.name ?? request.title.name,
+      aliases: request.searchTitle?.aliases ?? request.title.aliases,
+      ...(request.searchTitle?.year === null ? {} : { year: request.searchTitle?.year ?? request.title.year }),
       seasons: request.seasons.map((season) => season.seasonNumber),
       // Only the truly missing ones: episodes to replace join the need inside the
       // orchestrator and are described separately in the USER REQUESTS block.
