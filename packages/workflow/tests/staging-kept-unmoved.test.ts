@@ -216,7 +216,7 @@ describe("discardStaging refuses while a failed move's files are still in stagin
   it("TV playbook and task prompt say discardStaging is refused while unmoved files remain", () => {
     const sentence = "discardStaging is refused while files whose move failed are still in staging.";
     expect(readSkillSection("tv")).toContain(sentence);
-    expect(buildTvAnimeSystemPrompt({})).toContain(sentence);
+    expect(buildTvAnimeSystemPrompt({})).toMatch(/discardStaging is refused while.*remain in staging/);
   });
 });
 

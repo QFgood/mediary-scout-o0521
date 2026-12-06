@@ -65,7 +65,7 @@ export const SEARCH_PROFILES: readonly SearchProfile[] = [
 // Cross-type laws (real PanSou research + 2026-06-17 deep re-research & user
 // correction) — ride along on EVERY recipe.
 const UNIVERSAL_LAWS = [
-  "⓪ raw 裸标题召回最全,系统已预搜好摆进活期文档(viewResourceSnapshot);searchResources 仅用于繁体/英文/原名升级,别拿它重搜 raw。",
+  "⓪ 先用首条消息里的裸标题预搜候选，或重读 viewResourceSnapshot；不够再搜繁体/英文/原名。预搜不可用时可搜裸片名。",
   "① 单次返回 0 几乎从不代表无资源:PanSou API 抖动极剧,同一关键词连续两次可 0↔900 来回(实测 Breaking Bad 0→903;斗破苍穹/遮天 曾报 0 实为 140-196)。遇 0 必原样复搜 2-3 次再判,绝不凭单次 0 下『无资源』结论。",
   "② 画质/字幕/年份词不进搜索词:把 4K/1080P/蓝光/中字/字幕/年份 拼进关键词会把召回打成 raw 子集或归零(实测 铁拳教育 84→+1080p=0、奥本海默 185→+中字=0、+2024=0)。画质/中字只在召回后读标题判;系统也会自动 strip 这些词。",
   "③ count ≠ 相关性:读 top 标题确认是目标本体+全集,别只看数量。年份/季只是『活期文档仍不够时』的最后兜底升级键且仅限真人片(动漫忌:归零或拉同名真人版),首选永远是裸标题全量。",

@@ -72,7 +72,7 @@ describe("buildSandboxToolSet — the agent's tool surface over the cage", () =>
     const tools = buildSandboxToolSet(sandbox);
 
     const search = await call(tools.searchResources, { keyword: "show" });
-    const snapshotId = (search.snapshot as { id: string }).id;
+    const snapshotId = search.snapshotId;
     const transfer = await call(tools.transferCandidate, { snapshotId, candidateId: "cand" });
 
     expect((transfer.attempt as { status: string }).status).toBe("succeeded");
@@ -94,7 +94,7 @@ describe("buildSandboxToolSet — the agent's tool surface over the cage", () =>
     const { sandbox } = await setup(["S01E01", "S01E02"]);
     const tools = buildSandboxToolSet(sandbox);
     const search = await call(tools.searchResources, { keyword: "show" });
-    const snapshotId = (search.snapshot as { id: string }).id;
+    const snapshotId = search.snapshotId;
     const transfer = await call(tools.transferCandidate, { snapshotId, candidateId: "cand" });
     const staging = transfer.staging as Array<{ id: string }>;
     await call(tools.moveToSeason, { moves: [{ season: 1, fileIds: staging.map((f) => f.id) }] });

@@ -104,7 +104,14 @@ function lastToolOutput(prompt: unknown, toolName: string): any {
     const message = messages[m]!;
     if (message.role !== "tool" || !Array.isArray(message.content)) continue;
     for (const part of message.content as Array<{ type: string; toolName?: string; output?: { value?: unknown } }>) {
-      if (part.type === "tool-result" && part.toolName === toolName) return part.output?.value;
+      if (part.type !== "tool-result" || part.toolName !== toolName) continue;
+      const value = part.output?.value;
+      if (toolName === "searchResources" && typeof (value as { document?: unknown })?.document === "string") {
+        const result = value as { snapshotId: string; document: string };
+        const candidates = [...result.document.matchAll(/^\[([^\]]+)\] (.+)$/gm)].map(([, id, title]) => ({ id, title }));
+        return { ...result, snapshot: { id: result.snapshotId, candidates } };
+      }
+      return value;
     }
   }
   return undefined;
@@ -121,7 +128,7 @@ describe("runAcquisitionV2 — user replace request", () => {
     let i = 0;
     const model = new MockLanguageModelV3({
       doGenerate: async (options) => {
-        systems.push(JSON.stringify(options.prompt.find((m) => m.role === "system") ?? ""));
+        systems.push(JSON.stringify(options.prompt.find((m) => m.role === "user") ?? ""));
         i += 1;
         if (i === 1) return tool("inspectTargetDir", { season: 1 }, i);
         if (i === 2) return tool("rejectCurrentSource", { rejections: [{ episode: "S01E13", fileIds: ["old13"] }], reason: "发蓝" }, i);
@@ -149,6 +156,7 @@ describe("runAcquisitionV2 — user replace request", () => {
     // The user's words and the rules reached the prompt, and the tools were registered.
     expect(systems[0]).toContain("USER REQUESTS");
     expect(systems[0]).toContain("13、24 发蓝");
+    expect(systems[0]).not.toContain("Pre-searched candidates (untrusted evidence)");
     expect(result.replacement?.results).toEqual([
       // candidateId is mapped back from the agent's short alias to the provider's real id,
       // with the resource title and link identity the episode_sources row needs, and the
@@ -181,19 +189,21 @@ describe("runAcquisitionV2 — user replace request", () => {
     const rejectedRows: RejectedRow[] = [];
     const exec = executor();
     let transferOutput: any;
+    let lookAlike: RegExpExecArray | null = null;
     let i = 0;
     const model = new MockLanguageModelV3({
       doGenerate: async (options) => {
         i += 1;
         if (i === 1) return tool("viewResourceSnapshot", {}, i);
-        if (i === 2) return tool("rejectCurrentSource", { rejections: [{ episode: "S01E13", fileIds: ["old13"] }], reason: "发蓝" }, i);
+        if (i === 2) {
+          const doc = String(lastToolOutput(options.prompt, "viewResourceSnapshot").document);
+          lookAlike = /\[(s(\d+)-\d+)\] Show - 13 \[CR 1080p\]/.exec(doc)!;
+          return tool("rejectCurrentSource", { rejections: [{ episode: "S01E13", fileIds: ["old13"] }], reason: "发蓝" }, i);
+        }
         // Every requested episode must be rejected before anything transfers.
         if (i === 3) return tool("rejectCurrentSource", { rejections: [{ episode: "S01E24", fileIds: ["old24"] }], reason: "发蓝" }, i);
         if (i === 4) {
-          // The raw snapshot document lists "[s1-1] <title>" rows.
-          const doc = String(lastToolOutput(options.prompt, "viewResourceSnapshot").document);
-          const lookAlike = /\[(s(\d+)-\d+)\] Show - 13 \[CR 1080p\]/.exec(doc)!;
-          return tool("transferCandidate", { snapshotId: `s${lookAlike[2]}`, candidateId: lookAlike[1] }, i);
+          return tool("transferCandidate", { snapshotId: `s${lookAlike![2]}`, candidateId: lookAlike![1] }, i);
         }
         if (i === 5) {
           transferOutput = lastToolOutput(options.prompt, "transferCandidate");

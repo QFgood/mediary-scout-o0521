@@ -123,15 +123,15 @@ describe("runTvAcquisitionV2 — single TV entry over the V2 engine", () => {
     expect(result.transferAttempts).toEqual([]);
   });
 
-  it("threads qualityPreference→per-profile guidance into the agent's REAL system prompt", async () => {
-    // Capture the system prompt the agent actually receives, end to end through
+  it("threads qualityPreference→per-profile guidance into the agent's first user message", async () => {
+    // Capture the user message the agent actually receives, end to end through
     // run-tv-v2 → workflow-v2 → orchestrator → task-agents → agent-loop.
     function capturingModel(sink: { system: string }) {
       return new MockLanguageModelV3({
         doGenerate: async (options: unknown) => {
           const prompt = (options as { prompt?: unknown }).prompt;
           const system = (Array.isArray(prompt) ? prompt : []).find(
-            (m: { role?: string }) => m.role === "system",
+            (m: { role?: string }) => m.role === "user",
           );
           sink.system = JSON.stringify(system ?? prompt);
           return {

@@ -225,7 +225,7 @@ describe("runQueuedMovieAcquisition — agent memory reaches the engine", () => 
     const inner = inspectAndMarkModel();
     const model = new MockLanguageModelV3({
       doGenerate: async (options) => {
-        systems.push(JSON.stringify(options.prompt.find((m) => m.role === "system") ?? ""));
+        systems.push(JSON.stringify(options.prompt.find((m) => m.role === "user") ?? ""));
         return inner.doGenerate(options);
       },
     });
@@ -251,7 +251,6 @@ describe("runQueuedMovieAcquisition — memory is tagged with the run's concrete
     storage.seedDirectoryFiles(movieDir, [
       { id: "oppen_v", storageDirectoryId: movieDir, name: "Oppenheimer.2023.mkv", sizeBytes: 8_000_000_000, episodeCode: null, providerFileId: "oppen_v" },
     ]);
-    const inner = inspectAndMarkModel();
     let wrote = false;
     const model = new MockLanguageModelV3({
       doGenerate: async (options) => {
@@ -266,7 +265,8 @@ describe("runQueuedMovieAcquisition — memory is tagged with the run's concrete
             warnings: [],
           };
         }
-        return inner.doGenerate(options);
+        // Unmet coverage gives reflection a reason to run.
+        return { content: [{ type: "text" as const, text: "no coverage" }], finishReason: { unified: "stop" as const, raw: "stop" as const }, usage: USAGE, warnings: [] };
       },
     });
     await runQueuedMovieAcquisition({

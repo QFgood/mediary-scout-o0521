@@ -108,26 +108,14 @@ describe("runAcquisitionV2 — raw snapshot pre-warming integration", () => {
     };
     const executor = new FakeStorageExecutor({ directories: { staging: [], season: [] } });
 
-    // Model 调用 viewResourceSnapshot 工具查看预热候选
-    let viewCalled = false;
     const model = new MockLanguageModelV3({
       doGenerate: async ({ prompt }) => {
-        // 第一轮:检查 system prompt 包含预热计数指针
-        if (!viewCalled) {
-          const systemMsg = prompt.find((p) => p.role === "system");
-          expect(systemMsg?.content).toContain("2"); // prefetchedCandidateCount
-          expect(systemMsg?.content).toMatch(/RAW SNAPSHOT|活期文档/);
-          expect(systemMsg?.content).toContain("viewResourceSnapshot");
-
-          viewCalled = true;
-          return {
-            content: [{ type: "tool-call" as const, toolCallId: "c1", toolName: "viewResourceSnapshot", input: "{}" }],
-            finishReason: { unified: "tool-calls" as const, raw: "tool-calls" as const },
-            usage: USAGE,
-            warnings: [],
-          };
-        }
-        // 第二轮:agent 看到预热候选后,直接报告无覆盖(测试用)
+        const system = JSON.stringify(prompt.find((part) => part.role === "system"));
+        const user = JSON.stringify(prompt.find((part) => part.role === "user"));
+        expect(system).not.toContain("RAW SNAPSHOT");
+        expect(user).toContain("2 candidates");
+        expect(user).toContain("[s1-1] 铁拳教育 S01");
+        expect(user).toContain("[s1-2] 铁拳教育 全集");
         return {
           content: [{ type: "tool-call" as const, toolCallId: "c2", toolName: "reportNoCoverage", input: JSON.stringify({ reason: "test" }) }],
           finishReason: { unified: "tool-calls" as const, raw: "tool-calls" as const },
@@ -149,7 +137,7 @@ describe("runAcquisitionV2 — raw snapshot pre-warming integration", () => {
 
     // 预热搜索应该发生在 agent loop 之前
     expect(searches[0]).toBe("铁拳教育"); // 第一次搜索是预热
-    expect(viewCalled).toBe(true); // agent 确实调用了 viewResourceSnapshot
+    expect(result.steps).toBe(1); // candidates arrived without a tool round-trip
     // 预热的 snapshot 应该在 outcome 中
     expect(result.outcome.resourceSnapshots.some((s) => s.id === "snap_raw")).toBe(true);
   });
@@ -210,9 +198,9 @@ describe("runAcquisitionV2 — raw snapshot pre-warming integration", () => {
     const model = new MockLanguageModelV3({
       doGenerate: async ({ prompt }) => {
         if (!promptChecked) {
-          const systemMsg = prompt.find((p) => p.role === "system");
-          expect(systemMsg?.content).toContain("1"); // prefetchedCandidateCount
-          expect(systemMsg?.content).toMatch(/RAW SNAPSHOT|活期文档/);
+          const user = JSON.stringify(prompt.find((part) => part.role === "user"));
+          expect(user).toContain("1 candidates");
+          expect(user).toMatch(/RAW SNAPSHOT|活期文档/);
           promptChecked = true;
         }
         return {

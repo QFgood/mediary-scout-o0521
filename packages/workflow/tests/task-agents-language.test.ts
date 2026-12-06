@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { buildMovieSystemPrompt, buildTvAnimeSystemPrompt } from "../src/index.js";
+import { buildTaskAgentContext } from "../src/index.js";
 
 describe("languageLine — Chinese-subtitle selection guidance", () => {
   it("no preference → no LANGUAGE PREFERENCE block", () => {
-    expect(buildMovieSystemPrompt({})).not.toContain("LANGUAGE PREFERENCE");
+    expect(buildTaskAgentContext("movie", {})).not.toContain("LANGUAGE PREFERENCE");
   });
 
   it("中文 preference → release-nature judgement (strip prefix, scene vs community, no subtitle-file trust); movie SOFT, tv HARD", () => {
-    const p = buildMovieSystemPrompt({ preferredLanguage: "中文" });
+    const p = buildTaskAgentContext("movie", { preferredLanguage: "中文" });
     expect(p).toContain("LANGUAGE PREFERENCE");
     // judge by the release, after stripping PanSou's prepended Chinese name
     expect(p).toContain("STRIP");
@@ -21,13 +21,13 @@ describe("languageLine — Chinese-subtitle selection guidance", () => {
     expect(p).toContain("subtitleFallback");
     expect(p).not.toContain("中文 subtitles — a HARD requirement");
     // the shared release-nature wording reaches the TV/anime prompt too — which IS hard
-    const tv = buildTvAnimeSystemPrompt({ preferredLanguage: "中文" });
+    const tv = buildTaskAgentContext("tv", { preferredLanguage: "中文" });
     expect(tv).toContain("STRIP");
     expect(tv).toContain("HARD");
   });
 
   it("non-Chinese preference → still gives a generic release-language line (no regression)", () => {
-    const p = buildMovieSystemPrompt({ preferredLanguage: "English" });
+    const p = buildTaskAgentContext("movie", { preferredLanguage: "English" });
     expect(p).toContain("LANGUAGE PREFERENCE");
     expect(p).toContain("English");
   });
@@ -35,7 +35,7 @@ describe("languageLine — Chinese-subtitle selection guidance", () => {
 
 describe("languageLine — 国产 (CN-origin) content needs no 中字 judgement (国产电影 fix)", () => {
   it("movie + 中文 + CN origin → 国产 native line, the 中字 floor is skipped entirely", () => {
-    const p = buildMovieSystemPrompt({ preferredLanguage: "中文", originCountries: ["CN"] });
+    const p = buildTaskAgentContext("movie", { preferredLanguage: "中文", originCountries: ["CN"] });
     expect(p).toMatch(/国产|原生中文|中文对白/);
     expect(p).toMatch(/无需|不需要/);
     expect(p).not.toContain("subtitleFallback"); // no fallback machinery
@@ -43,17 +43,17 @@ describe("languageLine — 国产 (CN-origin) content needs no 中字 judgement 
   });
 
   it("movie + 中文 + foreign origin (US) → soft subtitle fallback (unchanged)", () => {
-    const p = buildMovieSystemPrompt({ preferredLanguage: "中文", originCountries: ["US"] });
+    const p = buildTaskAgentContext("movie", { preferredLanguage: "中文", originCountries: ["US"] });
     expect(p).toContain("subtitleFallback");
     expect(p).not.toMatch(/国产/);
   });
 
   it("movie + 中文 + no origin info → soft fallback (unchanged default)", () => {
-    expect(buildMovieSystemPrompt({ preferredLanguage: "中文" })).toContain("subtitleFallback");
+    expect(buildTaskAgentContext("movie", { preferredLanguage: "中文" })).toContain("subtitleFallback");
   });
 
   it("TV/anime + 中文 + CN origin → 国产 native line, the 中字 floor is skipped entirely (#72 fix)", () => {
-    const p = buildTvAnimeSystemPrompt({ preferredLanguage: "中文", originCountries: ["CN"] });
+    const p = buildTaskAgentContext("tv", { preferredLanguage: "中文", originCountries: ["CN"] });
     expect(p).toMatch(/国产|原生中文|中文对白/);
     expect(p).toMatch(/无需|不需要/);
     expect(p).not.toContain("HARD requirement"); // no hard floor for domestic content
@@ -61,13 +61,13 @@ describe("languageLine — 国产 (CN-origin) content needs no 中字 judgement 
   });
 
   it("TV/anime + 中文 + foreign origin (US) → HARD requirement for 中字", () => {
-    const p = buildTvAnimeSystemPrompt({ preferredLanguage: "中文", originCountries: ["US"] });
+    const p = buildTaskAgentContext("tv", { preferredLanguage: "中文", originCountries: ["US"] });
     expect(p).toContain("HARD requirement");
     expect(p).not.toMatch(/国产/);
   });
 
   it("TV/anime + 中文 + no origin info → HARD requirement (unchanged default)", () => {
-    const p = buildTvAnimeSystemPrompt({ preferredLanguage: "中文" });
+    const p = buildTaskAgentContext("tv", { preferredLanguage: "中文" });
     expect(p).toContain("HARD requirement");
     expect(p).not.toMatch(/国产/);
   });
@@ -76,7 +76,7 @@ describe("languageLine — 国产 (CN-origin) content needs no 中字 judgement 
 describe("languageLine — 中字软默认按品牌注册表解耦 (Task 4)", () => {
   it("115/quark drives strengthen the Chinese-subs soft default for foreign titles", () => {
     for (const provider of ["pan115", "quark"]) {
-      const p = buildTvAnimeSystemPrompt({
+      const p = buildTaskAgentContext("tv", {
         preferredLanguage: "中文",
         originCountries: ["US"],
         storageProvider: provider,
@@ -87,7 +87,7 @@ describe("languageLine — 中字软默认按品牌注册表解耦 (Task 4)", ()
   });
 
   it("guangya does NOT apply the strengthened Chinese-subs default", () => {
-    const p = buildTvAnimeSystemPrompt({
+    const p = buildTaskAgentContext("tv", {
       preferredLanguage: "中文",
       originCountries: ["US"],
       storageProvider: "guangya",
@@ -98,7 +98,7 @@ describe("languageLine — 中字软默认按品牌注册表解耦 (Task 4)", ()
 
   it("CN-origin content still skips 中字 judgment regardless of provider (regression check)", () => {
     for (const provider of ["pan115", "quark", "guangya"]) {
-      const p = buildTvAnimeSystemPrompt({
+      const p = buildTaskAgentContext("tv", {
         preferredLanguage: "中文",
         originCountries: ["CN"],
         storageProvider: provider,

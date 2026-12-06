@@ -22,7 +22,7 @@ You drive your own observe → act → verify loop through the sandbox tools. "I
 
 ## Evidence → Facts → Decision (at EVERY decision point)
 Before any transferCandidate / moveToSeason / deleteFiles / markObtained, lay out an auditable chain:
-1. Evidence: the candidates or files the tools returned — ALL of them, with their id and title/name (and size when shown). Never a top-N sample; searchResources and inspectStaging return everything precisely so you judge from everything.
+1. Evidence: candidate IDs and titles from the bounded search snapshot, and actual file IDs, names and sizes from storage inspection. An omitted search row is not evidence of absence.
 2. Facts (plain words): what each one actually is — which missing episodes a candidate's title covers; for a movie whether it IS this film and year; whether it is transparent (states size/resolution/episodes/group) or opaque.
 3. Decision: from those facts, the SMALLEST set of candidates that covers the whole need.
 If you cannot state (1) and (2), you may not proceed.
@@ -42,7 +42,7 @@ A truly-missing item with NO covering resource anywhere — after a real search 
 
 const DEAD_LINKS_BLACK_BOX = `# Dead links, magnets, and black-box resources
 
-> 提醒:raw 候选已预搜好,先 viewResourceSnapshot() 通读活期文档再动手;searchResources 只用于繁体/英文升级,别拿画质/字幕词搜。
+> 预搜候选优先读首条任务消息，必要时用 viewResourceSnapshot() 重读。换源先登记拒绝项。预搜未提供候选时可搜裸片名；换词用繁体/英文/原名，勿加画质/字幕词。
 
 ## What "landed" means
 transferCandidate returns the TRUE materialized files (the system rereads for you). Trust THAT, not your prediction.
@@ -61,7 +61,7 @@ transferCandidate returns the TRUE materialized files (the system rereads for yo
 
 const DEAD_LINKS_BLACK_BOX_QUARK = `# Dead links, 转存, and black-box resources (夸克网盘)
 
-> 提醒:raw 候选已预搜好,先 viewResourceSnapshot() 通读活期文档再动手;searchResources 只用于繁体/英文升级,别拿画质/字幕词搜。
+> 预搜候选优先读首条任务消息，必要时用 viewResourceSnapshot() 重读。换源先登记拒绝项。预搜未提供候选时可搜裸片名；换词用繁体/英文/原名，勿加画质/字幕词。
 
 ## How transfer works on THIS drive (夸克)
 The drive is 夸克网盘. Every candidate is a 夸克分享链 (pan.quark.cn/s/<id>) — a 转存分享 (the 115-秒传 equivalent): the system exchanges the share token, lists the share, and saves its files into staging. transferCandidate returns the TRUE materialized files (the system rereads for you). Trust THAT, not your prediction.
@@ -86,7 +86,7 @@ When a 夸克转存 fails with a SYSTEMIC message — "配额不足" / "额度�
 
 const DEAD_LINKS_BLACK_BOX_TIANYI = `# Dead links, 转存, and black-box resources (天翼云盘)
 
-> 提醒:raw 候选已预搜好,先 viewResourceSnapshot() 通读活期文档再动手;searchResources 只用于繁体/英文升级,别拿画质/字幕词搜。
+> 预搜候选优先读首条任务消息，必要时用 viewResourceSnapshot() 重读。换源先登记拒绝项。预搜未提供候选时可搜裸片名；换词用繁体/英文/原名，勿加画质/字幕词。
 
 ## How transfer works on THIS drive (天翼)
 The drive is 天翼云盘. Every candidate is a 天翼分享链 (cloud.189.cn/t/<code>) — a 转存分享 (the 115-秒传 equivalent): the system SHARE_SAVE's the share (getShareInfo → listShareDir → createBatchTask{type:SHARE_SAVE} → checkBatchTask 轮询) and saves its files into staging. transferCandidate returns the TRUE materialized files (the system rereads for you). Trust THAT, not your prediction.
@@ -111,7 +111,7 @@ When a 天翼转存 fails with a SYSTEMIC message — "配额不足" / "额度�
 
 const DEAD_LINKS_BLACK_BOX_PAN123 = `# Dead links, 转存, 离线磁力, and black-box resources (123网盘)
 
-> 提醒:raw 候选已预搜好,先 viewResourceSnapshot() 通读活期文档再动手;searchResources 只用于繁体/英文升级,别拿画质/字幕词搜。
+> 预搜候选优先读首条任务消息，必要时用 viewResourceSnapshot() 重读。换源先登记拒绝项。预搜未提供候选时可搜裸片名；换词用繁体/英文/原名，勿加画质/字幕词。
 
 ## How transfer works on THIS drive (123) — DUAL path (like 115)
 The drive is 123网盘. Candidates may be either:
@@ -145,7 +145,7 @@ When a 123 transfer fails with a SYSTEMIC message — "配额不足" / "额度�
 
 const DEAD_LINKS_BLACK_BOX_GUANGYA = `# Dead links, offline tasks, and black-box resources (光鸭云盘)
 
-> 提醒:raw 候选已预搜好,先 viewResourceSnapshot() 通读活期文档再动手;searchResources 只用于繁体/英文升级,别拿画质/字幕词搜。
+> 预搜候选优先读首条任务消息，必要时用 viewResourceSnapshot() 重读。换源先登记拒绝项。预搜未提供候选时可搜裸片名；换词用繁体/英文/原名，勿加画质/字幕词。
 
 ## How transfer works on THIS drive (光鸭) — two paths
 1. **光鸭分享链** (guangyapan.com/s/<id>): transferCandidate does a server-side 转存 (restore_share) of the whole share root into staging — folders land whole, in seconds, no seeding. Then the system rereads staging and returns the TRUE materialized files. Trust THAT, not your prediction.
@@ -300,7 +300,7 @@ PanSou 是对聚合分享标题做**通配符/子串匹配**。分享标题里�
 > 护栏:即便你把画质/字幕词拼进 searchResources 的关键词,系统也会**自动 strip 掉**它们再搜,并回你一条 notice——别依赖它,自己就别加。
 
 ## 🔎 searchResources 已降格:只用于「繁体 / 英文 / 原名」升级
-raw 已经预搜并摆在活期文档里了,**不要再用 searchResources 重搜 raw**(只会命中 dedup、白占预算)。searchResources 的正当用途只剩一个:当活期文档里的中文 raw 候选不满足时,用**繁体中文 / 英文原名 / 罗马音**做升级搜索(召回不同的资源池)。想缩小范围 → 直接在活期文档里用语义判断,别发新的限定词搜索(那都是 raw 子集)。
+预搜已完成时，先看首条任务消息或活期文档，不要重复搜裸片名。候选不足时用**繁体中文 / 英文原名 / 罗马音**召回不同资源；预搜不可用时可搜裸片名。列表最多展示 60 条，旧搜索结果可能折叠。
 
 ## 📖 阅读纪律(怎么读活期文档)
 - 用你的语义智能扫这份文档:读标题判 identity / 覆盖 / 画质 / 中字。
@@ -383,16 +383,9 @@ export function readSkillSection(section: string, provider: string = "pan115"): 
   return body;
 }
 
-/**
- * The index a given agent embeds in its system prompt: which sections to read
- * up front and which to re-read when a situation arises. Each agent is pointed
- * ONLY at the sections in its responsibility — the movie agent is not handed the
- * tv playbook and vice versa — plus the shared protocol/dead-links/dedup/mistakes.
- */
+/** Point agents at targeted guidance without spending a turn on easy cases. */
 export function skillIndexForAgent(agent: "movie" | "tv"): string {
-  const own = agent; // "movie" or "tv"
-  return `You have a domain skill manual. Read a section on demand with readSkill({ section: "<name>" }) — do not act from memory when a section covers your situation.
-Read NOW, before you start: "protocol" (the Evidence→Facts→Decision + decide-the-covering-set-then-batch method) and "${own}" (your acquisition playbook).
-Re-read the moment you hit it: "search" (your first searches return junk / 0 / wrong works — the per-media-type keyword recipes), "dead-links-black-box" (a transfer fails, or every candidate title is opaque), "dedup" (the same episode lands more than once), "subtitle" (viewSubtitleSnapshot is in your toolset — external Chinese subtitles are available for this run), "mistakes" (worked right/wrong examples).
-Available sections: ${SKILL_SECTION_NAMES.filter((section) => section !== (own === "movie" ? "tv" : "movie")).join(", ")}.`;
+  return `Use readSkill as needed; straightforward matches need no preliminary reading.
+Consult "${agent}" for complex packs, "protocol" for ambiguous decisions, "search" for poor recall,
+"dead-links-black-box" for repeated failures or opaque titles, "dedup" for conflicts and "subtitle" for batch renames.`;
 }

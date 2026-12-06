@@ -22,22 +22,10 @@ describe("subtitle skill section", () => {
   });
 });
 
-describe("skillIndexForAgent — Available-sections line derives from the single source of truth", () => {
-  it("lists every registered section except the OTHER agent's playbook (cannot drift)", () => {
-    for (const agent of ["movie", "tv"] as const) {
-      const other = agent === "movie" ? "tv" : "movie";
-      const line = skillIndexForAgent(agent)
-        .split("\n")
-        .find((l) => l.startsWith("Available sections:"));
-      expect(line).toBeDefined();
-      const listed = line!
-        .replace("Available sections:", "")
-        .replace(/\.$/, "")
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .sort();
-      expect(listed).toEqual([...SKILL_SECTION_NAMES].filter((s) => s !== other).sort());
-    }
-  });
+it("the on-demand index only references registered sections", () => {
+  for (const agent of ["movie", "tv"] as const) {
+    const names = [...skillIndexForAgent(agent).matchAll(/"([^"]+)"/g)].map((match) => match[1]);
+    expect(names).toContain(agent);
+    for (const name of names) expect(SKILL_SECTION_NAMES).toContain(name);
+  }
 });

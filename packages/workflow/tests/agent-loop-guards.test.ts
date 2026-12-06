@@ -8,13 +8,12 @@ import {
   budgetSoftThreshold,
   BUDGET_SOFT_HEADROOM,
   stepReflectionNudge,
-  prepareStepSystemOverride,
+  prepareStepReminder,
   buildRepetitionStop,
   buildSystemicBlockStop,
   hasSystemicTransferBlock,
   hasSuccessfulFinish,
   hasSuccessfulNoCoverageReport,
-  reflectionSystemOverride,
   toStepSignature,
   PAN115_TRANSFER_RESERVE_CALLS,
 } from "../src/index.js";
@@ -108,20 +107,10 @@ describe("hasSystemicTransferBlock / buildSystemicBlockStop", () => {
   });
 });
 
-describe("reflectionSystemOverride", () => {
-  const base = "BASE SYSTEM";
-
-  it("injects the reminder once within the last N steps before the cap", () => {
-    // maxSteps 60, remind within last 10 → from step 50.
-    expect(reflectionSystemOverride({ stepNumber: 50, maxSteps: 60, baseSystem: base })).toContain(
-      STEP_50_REMINDER,
-    );
-    expect(reflectionSystemOverride({ stepNumber: 55, maxSteps: 60, baseSystem: base })).toContain(base);
-  });
-
-  it("does NOT inject before the threshold", () => {
-    expect(reflectionSystemOverride({ stepNumber: 49, maxSteps: 60, baseSystem: base })).toBeUndefined();
-    expect(reflectionSystemOverride({ stepNumber: 0, maxSteps: 60, baseSystem: base })).toBeUndefined();
+describe("step cap reminder", () => {
+  it("starts at step 50 of 60", () => {
+    expect(prepareStepReminder({ stepNumber: 50, maxSteps: 60 })).toBe(STEP_50_REMINDER);
+    expect(prepareStepReminder({ stepNumber: 49, maxSteps: 60 })).toBeUndefined();
   });
 
   it("reminder is calm, not scary — frames a normal wrap-up + next-patrol safety net", () => {
@@ -194,58 +183,53 @@ describe("budgetSoftThreshold (derive soft from configured hard)", () => {
   });
 });
 
-describe("prepareStepSystemOverride (composes step-cap + budget nudges)", () => {
-  const base = "BASE SYSTEM";
+describe("prepareStepReminder (composes step-cap + budget nudges)", () => {
   it("budget only: over 240 calls, far from step cap → budget nudge, no step nudge", () => {
-    const s = prepareStepSystemOverride({ stepNumber: 5, maxSteps: 60, baseSystem: base, apiCallsSpent: 250 })!;
+    const s = prepareStepReminder({ stepNumber: 5, maxSteps: 60, apiCallsSpent: 250 })!;
     expect(s).toContain(BUDGET_REMINDER);
     expect(s).not.toContain(STEP_50_REMINDER);
-    expect(s).toContain(base);
   });
   it("step only: near cap, under budget → step nudge, no budget nudge", () => {
-    const s = prepareStepSystemOverride({ stepNumber: 55, maxSteps: 60, baseSystem: base, apiCallsSpent: 10 })!;
+    const s = prepareStepReminder({ stepNumber: 55, maxSteps: 60, apiCallsSpent: 10 })!;
     expect(s).toContain(STEP_50_REMINDER);
     expect(s).not.toContain(BUDGET_REMINDER);
   });
   it("both: near cap AND over budget → both nudges appended", () => {
-    const s = prepareStepSystemOverride({ stepNumber: 55, maxSteps: 60, baseSystem: base, apiCallsSpent: 260 })!;
+    const s = prepareStepReminder({ stepNumber: 55, maxSteps: 60, apiCallsSpent: 260 })!;
     expect(s).toContain(STEP_50_REMINDER);
     expect(s).toContain(BUDGET_REMINDER);
   });
   it("neither → undefined (no override)", () => {
-    expect(prepareStepSystemOverride({ stepNumber: 5, maxSteps: 60, baseSystem: base, apiCallsSpent: 10 })).toBeUndefined();
-    expect(prepareStepSystemOverride({ stepNumber: 5, maxSteps: 60, baseSystem: base })).toBeUndefined();
+    expect(prepareStepReminder({ stepNumber: 5, maxSteps: 60, apiCallsSpent: 10 })).toBeUndefined();
+    expect(prepareStepReminder({ stepNumber: 5, maxSteps: 60 })).toBeUndefined();
   });
   it("a recovery near the cap or over budget gets only the recovery reminder", () => {
     const reminder =
       "【进度提醒】这次整理快到上限了。请:① 已确认是季目录缺的视频,moveToSeason 入季并 markObtained;② 还没判断清楚的文件不要删,也不要 discardStaging——留着,下次会再整理;③ finish。";
-    const nearCap = prepareStepSystemOverride({
+    const nearCap = prepareStepReminder({
       stepNumber: 55,
       maxSteps: 60,
-      baseSystem: base,
       apiCallsSpent: 10,
       stagingRecovery: true,
     })!;
-    const overBudget = prepareStepSystemOverride({
+    const overBudget = prepareStepReminder({
       stepNumber: 5,
       maxSteps: 60,
-      baseSystem: base,
       apiCallsSpent: 260,
       stagingRecovery: true,
     })!;
-    expect(nearCap).toBe(`${base}\n\n${reminder}`);
-    expect(overBudget).toBe(`${base}\n\n${reminder}`);
+    expect(nearCap).toBe(reminder);
+    expect(overBudget).toBe(reminder);
     expect(nearCap).not.toContain("discardStaging 清空");
     expect(overBudget).not.toContain(STEP_50_REMINDER);
     expect(overBudget).not.toContain(BUDGET_REMINDER);
-    expect(prepareStepSystemOverride({
+    expect(prepareStepReminder({
       stepNumber: 5,
       maxSteps: 60,
-      baseSystem: base,
       apiCallsSpent: 10,
       stagingRecovery: true,
     })).toBeUndefined();
-    const ordinary = prepareStepSystemOverride({ stepNumber: 55, maxSteps: 60, baseSystem: base, apiCallsSpent: 260 })!;
+    const ordinary = prepareStepReminder({ stepNumber: 55, maxSteps: 60, apiCallsSpent: 260 })!;
     expect(ordinary).toContain(STEP_50_REMINDER);
     expect(ordinary).toContain(BUDGET_REMINDER);
   });

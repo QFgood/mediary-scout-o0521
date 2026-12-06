@@ -317,7 +317,7 @@ describe("runMovieAcquisitionV2 — user request (replace_request run)", () => {
       doGenerate: async (options) => {
         calls += 1;
         if (calls === 1) {
-          system = JSON.stringify(options.prompt.find((m) => m.role === "system") ?? "");
+          system = JSON.stringify(options.prompt.find((m) => m.role === "user") ?? "");
           tools = (options.tools ?? []).map((t) => t.name);
           return tool("rejectCurrentSource", { rejections: [{ fileIds: ["oldfilm"] }], reason: "假片" });
         }
