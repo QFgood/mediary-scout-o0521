@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { MockLanguageModelV3 } from "ai/test";
-import { runAcquisitionV2 } from "../src/acquisition-v2/orchestrator.js";
+import { runAcquisitionV2, selectPresearchKeyword } from "../src/acquisition-v2/orchestrator.js";
 import type { ResourceProvider } from "../src/ports.js";
 import type { ResourceSnapshot } from "../src/domain.js";
 import { FakeStorageExecutor } from "../src/fakes.js";
@@ -85,6 +85,51 @@ describe("runAcquisitionV2 — composition root wiring real adapters + sandbox +
 });
 
 describe("runAcquisitionV2 — raw snapshot pre-warming integration", () => {
+  it.each([
+    ["リコリス・リコイル Friends are thieves of time.", ["リコリス", "莉可丽丝：短篇动画", "  莉可丽丝  "], "莉可丽丝"],
+    ["Some English Title", ["另一个较长的电影别名", "中文主译名", "English"], "中文主译名"],
+    ["鉄拳てつけん", ["鉄拳・アニメ", "铁拳"], "铁拳"],
+    ["原始中文片名", ["短片"], "原始中文片名"],
+    ["Some English Title", ["Another Title", "カタカナ"], "Some English Title"],
+  ] as const)("chooses a raw keyword for %s", (title, aliases, expected) => {
+    expect(selectPresearchKeyword({ title, aliases: [...aliases] })).toBe(expected);
+  });
+
+  it.each(["alias hit", "fallback hit", "fallback unavailable"] as const)(
+    "handles %s in code before the first model turn",
+    async (scenario) => {
+      const searches: string[] = [];
+      const title = "リコリス Friends are thieves of time.";
+      const alias = "莉可丽丝";
+      const model = new MockLanguageModelV3({ doGenerate: async ({ prompt }) => {
+        const user = JSON.stringify(prompt.find(({ role }) => role === "user"));
+        if (scenario === "fallback unavailable") expect(user).not.toContain("Pre-searched candidates");
+        else expect(user).toContain(scenario === "alias hit" ? "alias release" : "fallback release");
+        return { content: [{ type: "text", text: "done" }], finishReason: { unified: "stop", raw: "stop" }, usage: USAGE, warnings: [] };
+      } });
+      await runAcquisitionV2({
+        workflowRunId: "raw-alias", model, presearchRetryDelayMs: 0,
+        target: { kind: "tv", title, aliases: [alias], seasons: [1], missingEpisodes: ["S01E01"], qualityPreference: "1080p" },
+        stagingDirectoryId: "staging", targetSeasonDirectoryIds: { 1: "season" },
+        executor: new FakeStorageExecutor({ directories: { staging: [], season: [] } }),
+        provider: { search: async ({ keyword }) => {
+          searches.push(keyword);
+          if (keyword === title && scenario === "fallback unavailable") throw new Error("PanSou unavailable");
+          const snapshot = { ...emptySnapshot(keyword), id: keyword === alias ? "alias" : "primary" };
+          if ((keyword === alias && scenario === "alias hit") || (keyword === title && scenario === "fallback hit")) {
+            snapshot.candidates.push({
+              id: "raw-candidate", snapshotId: snapshot.id, index: 0, title: keyword === alias ? "alias release" : "fallback release",
+              type: "115", source: "pansou", providerPayload: {},
+            });
+          }
+          return snapshot;
+        } },
+      });
+      expect(searches).toEqual(scenario === "alias hit" ? [alias] : [alias, title]);
+      expect(model.doGenerateCalls).toHaveLength(1);
+    },
+  );
+
   it("primes raw snapshot before building prompt, snapshot visible to agent", async () => {
     const searches: string[] = [];
     const provider: ResourceProvider = {

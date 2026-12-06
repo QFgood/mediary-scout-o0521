@@ -41,6 +41,18 @@ export type AcquisitionV2Target =
   | ({ kind: "tv" } & TvAnimeTarget)
   | ({ kind: "movie" } & MovieTarget);
 
+/** Prefer concise Chinese release names in domestic search indexes. */
+export function selectPresearchKeyword(target: Pick<AcquisitionV2Target, "title" | "aliases">): string {
+  const isChineseTitle = (value: string) => /\p{Script=Han}/u.test(value) && !/[\u3040-\u30ff\uff66-\uff9f]/u.test(value);
+  if (isChineseTitle(target.title)) return target.title;
+  let best: string | undefined;
+  for (const alias of target.aliases) {
+    const candidate = alias.trim();
+    if (isChineseTitle(candidate) && (best === undefined || candidate.length < best.length)) best = candidate;
+  }
+  return best ?? target.title;
+}
+
 export interface RunAcquisitionV2Request {
   provider: ResourceProvider;
   executor: StorageExecutor;
@@ -529,9 +541,15 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   let prefetchedCandidateCount: number | undefined;
   if (!request.stagingRecovery) {
     try {
-      const rawKeyword = request.target.title; // bare title (中文名), no quality/subtitle/year
+      const rawKeyword = selectPresearchKeyword(request.target);
       await sandbox.primeRawSnapshot(rawKeyword);
       prefetchedCandidateCount = sandbox.viewResourceSnapshot().candidateCount;
+      if (rawKeyword !== request.target.title && prefetchedCandidateCount === 0) {
+        // A fallback is one extra provider call, even if the original title's
+        // search is unavailable. Keep the usable alias evidence in that case.
+        await sandbox.primeRawSnapshot(request.target.title, { fallback: true });
+        prefetchedCandidateCount = sandbox.viewResourceSnapshot().candidateCount;
+      }
     } catch (error) {
       // Provider unavailable → no pre-warm; agent will searchResources normally.
       // Do NOT crash the workflow.

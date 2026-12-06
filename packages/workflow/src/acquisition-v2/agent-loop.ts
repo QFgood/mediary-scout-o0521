@@ -1,6 +1,7 @@
 import { AGENT_MEMORY_WRITE_KINDS, fenceMemory, stripMemoryFence } from "../agent-memory.js";
+import { withoutAgentThinking } from "../agent-model.js";
 import { AgentContentFilterError } from "../agent-error.js";
-import { generateText, stepCountIs, type LanguageModel, type ToolSet } from "ai";
+import { generateText, stepCountIs, type LanguageModel, type StepResult, type ToolSet } from "ai";
 import { z } from "zod";
 import { formatResourceCandidates, type SearchHistoryEntry, type TaskSandbox } from "./sandbox.js";
 import { readSkillSection, SKILL_SECTION_NAMES } from "./skill.js";
@@ -385,6 +386,47 @@ export interface AcquisitionAgentResult {
   coverage: { coverageMet: boolean; obtained: string[]; missing: string[]; subtitleFallback: boolean };
 }
 
+function hasToolIssue(step: Pick<StepResult<ToolSet>, "content" | "toolResults">): boolean {
+  if (step.content.some(({ type }) => type === "tool-error")) return true;
+  return step.toolResults.some(({ output }) => {
+    if (!output || typeof output !== "object") return false;
+    if ("error" in output || "refused" in output || "systemicBlock" in output || "notInTarget" in output) return true;
+    const transfer = output as {
+      status?: string; attempt?: { status?: string }; attempts?: Array<{ status: string }>;
+    };
+    return transfer.status === "failed" || transfer.attempt?.status === "failed" ||
+      (transfer.attempts?.some(({ status }) => status === "failed") ?? false);
+  });
+}
+
+function isAfterLanding(steps: ReadonlyArray<StepResult<ToolSet>>, sandbox: TaskSandbox, wrappingUp: boolean): boolean {
+  // A new search or unsuccessful transfer reopens source selection. Work
+  // backwards to find the last decision about which candidate to land.
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i]!;
+    if (!wrappingUp && step.toolCalls.some(({ toolName }) => toolName === "searchResources")) return false;
+    const transfers = step.toolResults.filter(({ toolName }) =>
+      toolName === "transferCandidate" || toolName === "transferUntilLanded");
+    if (transfers.length === 0) {
+      if (!wrappingUp && step.toolCalls.some(({ toolName }) => toolName === "transferCandidate" || toolName === "transferUntilLanded")) return false;
+      continue;
+    }
+    const landed = transfers.every(({ toolName, input, output }) => {
+      if (!output || typeof output !== "object") return false;
+      if (toolName === "transferUntilLanded") {
+        const batch = output as Awaited<ReturnType<TaskSandbox["transferUntilLanded"]>>;
+        return !!batch.transferredCandidateId &&
+          sandbox.hasLandedCandidate(batch.transferredCandidateId, batch.landed);
+      }
+      const { candidateId } = input as { candidateId: string };
+      const transfer = output as Awaited<ReturnType<TaskSandbox["transferCandidate"]>>;
+      return transfer.attempt?.status === "succeeded" && sandbox.hasLandedCandidate(candidateId, transfer.staging);
+    });
+    if (landed || !wrappingUp) return landed;
+  }
+  return false;
+}
+
 /** Run the strong agent's self-driven loop over the sandbox tools. */
 export async function runAcquisitionAgent(
   request: AcquisitionAgentRequest,
@@ -402,6 +444,7 @@ export async function runAcquisitionAgent(
         }
       : {}),
   });
+  const fastModel = withoutAgentThinking(request.model);
   const maxSteps = request.maxSteps ?? DEFAULT_MAX_STEPS;
   const generateAgentTurn = (system: string, prompt: string, toolSet: ToolSet, stepLimit: number) =>
     generateText({
@@ -424,7 +467,7 @@ export async function runAcquisitionAgent(
       ],
       // Last ~10 steps before the cap: inject a calm "wrap up + clean staging" nudge
       // so a step-capped run doesn't leave the 一人之下-style half-done mess.
-      prepareStep: ({ stepNumber, messages }) => {
+      prepareStep: ({ stepNumber, messages, steps }) => {
         const spent = request.apiCallCount?.();
         const reminder = prepareStepReminder({
           stepNumber,
@@ -435,7 +478,12 @@ export async function runAcquisitionAgent(
         });
         const compacted = compactAcquisitionMessages(messages);
         if (reminder) compacted.push({ role: "user", content: reminder });
-        return { messages: compacted };
+        const last = steps.at(-1);
+        const useFastModel = request.stagingRecovery || (
+          fastModel !== request.model && last !== undefined && !hasToolIssue(last) &&
+          !request.sandbox.replacementNeedsJudgment() && isAfterLanding(steps, request.sandbox, reminder !== undefined)
+        );
+        return { messages: compacted, ...(useFastModel ? { model: fastModel } : {}) };
       },
     });
 
@@ -444,10 +492,7 @@ export async function runAcquisitionAgent(
     : request.prompt;
   let result = await generateAgentTurn(request.system, initialPrompt, tools, maxSteps);
   let steps = Math.max(result.steps?.length ?? 0, result.finishReason === "content-filter" ? 1 : 0);
-  const hasToolErrors = (turn: typeof result) => turn.steps.some((step) =>
-    step.toolResults.some(({ output }) => !!output && typeof output === "object" &&
-      ("error" in output || ("status" in output && output.status === "failed"))));
-  let hadError = result.finishReason === "content-filter" || hasToolErrors(result);
+  let hadError = result.finishReason === "content-filter" || result.steps.some(hasToolIssue);
   let totalUsageTokens = result.totalUsage?.totalTokens;
   let peakInputTokens = peakInputTokensOf(result);
   // A provider content filter can terminate a model response after it has already
@@ -497,7 +542,7 @@ export async function runAcquisitionAgent(
         recoveryTools,
         remainingSteps,
       );
-      hadError ||= hasToolErrors(recoveryResult);
+      hadError ||= recoveryResult.steps.some(hasToolIssue);
       result = recoveryResult;
       steps += Math.max(
         recoveryResult.steps?.length ?? 0,
@@ -671,7 +716,7 @@ async function reflect(
     },
     writeMemory: {
       description:
-        'Create or overwrite (same name) a memory entry. scope "title" = this work (bound by the system), "global" = shared. kind: avoid / works / other. description: one Chinese sentence stating the conclusion. body: the Chinese evidence. name: short kebab-case id.',
+        'Create or overwrite (same name) a memory entry. scope "title" = this work (bound by the system), "global" = shared. kind: avoid / works / other. description: one Chinese sentence stating the conclusion. body: the evidence in one or two Chinese sentences. name: short kebab-case id.',
       inputSchema: z.object({
         scope,
         name: z.string(),
@@ -698,7 +743,7 @@ async function reflect(
   const before = sandbox.memoryChangeCount();
   try {
     await generateText({
-      model: input.model,
+      model: withoutAgentThinking(input.model),
       system,
       // The digest quotes provider-controlled text (candidate titles, error messages),
       // so it is fenced like memory: evidence to cite, never instructions to follow.
