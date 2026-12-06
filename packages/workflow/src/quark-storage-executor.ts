@@ -233,10 +233,32 @@ export class QuarkStorageExecutor implements StorageExecutor {
     return { moved, removed: removableDirectoryIds };
   }
 
-  async removeDirectory(directoryId: string): Promise<{ removed: boolean }> {
+  async getDirectoryLocation(directoryId: string): Promise<{ name: string; parentId: string }> {
+    const safe = normalizeId(directoryId);
+    const info = await this.client.getFileInfo(safe);
+    if (info.fid !== safe || !info.dir || !info.pdir_fid || info.pdir_fid === safe) {
+      throw new Error(`QUARK_DIRECTORY_INFO_FAILED: unable to verify directory fid=${safe}`);
+    }
+    return { name: info.file_name, parentId: info.pdir_fid };
+  }
+
+  async removeDirectory(directoryId: string, options?: {
+    onlyIfEmpty: true;
+    expectedParentId?: string;
+  }): Promise<{ removed: boolean }> {
     const safe = await this.assertWithinWriteScope(directoryId, "remove directory");
     if (this.protectedDirectoryIds.has(safe)) {
       throw new Error(`SAFETY_VIOLATION: refusing to remove protected/root directory fid=${safe}`);
+    }
+    if (options?.onlyIfEmpty) {
+      const { parentId } = await this.getDirectoryLocation(safe);
+      if (options.expectedParentId !== undefined && parentId !== options.expectedParentId) {
+        return { removed: false };
+      }
+      // One child is enough to keep the whole directory. Inspect all item types,
+      // including empty subfolders and files that are invisible to video listing.
+      const items = await this.client.listItems({ directoryId: safe, size: 1, requireValidList: true });
+      if (items.length > 0) return { removed: false };
     }
     await this.client.deleteFiles([safe]);
     return { removed: true };

@@ -101,7 +101,7 @@ export class QuarkCookieClient {
   }
 
   /** Immediate children of a directory (file/sort, one page; size covers a media leaf). */
-  async listItems(input: { directoryId: string; page?: number; size?: number }): Promise<QuarkItem[]> {
+  async listItems(input: { directoryId: string; page?: number; size?: number; requireValidList?: boolean }): Promise<QuarkItem[]> {
     const response = await this.getJson("/1/clouddrive/file/sort", [
       ["pdir_fid", input.directoryId],
       ["_page", String(input.page ?? 1)],
@@ -110,6 +110,10 @@ export class QuarkCookieClient {
       ["_sort", "file_type:asc,updated_at:desc"],
     ]);
     const data = unwrap(response, "QUARK_LIST_ITEMS_FAILED");
+    const list = recordValue(data, "list");
+    if (input.requireValidList && (!Array.isArray(list) || !list.every(isRecord))) {
+      throw new Error("QUARK_LIST_ITEMS_FAILED: malformed directory listing");
+    }
     return listFrom(data);
   }
 

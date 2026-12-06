@@ -1,7 +1,9 @@
 import { legacyArray, legacyObject, readMediaEpisodes } from "./legacy-media.js";
 import { DEFAULT_ACCOUNT_ID, episodeCode } from "./domain.js";
 import type { EpisodeState, MediaTitle, SavedMediaFile, TrackedSeason, WorkflowKind } from "./domain.js";
-import type { StorageExecutor } from "./ports.js";
+import type { QuarkStorageExecutor } from "./quark-storage-executor.js";
+import { legacyMediaLibraryFolderName, tmdbIdFromMediaLibraryFolderName } from "./media-library-folder.js";
+import { storageTitleName } from "./storage-name.js";
 import type { PersistWorkflowRunSnapshotInput, TrackedSeasonState, WorkflowRepository } from "./repository.js";
 
 export interface MediaIdentity {
@@ -321,9 +323,13 @@ const activeKinds: WorkflowKind[] = [
 interface QuarkCleanupContext {
   repository: WorkflowRepository;
   scope: { accountId: string; connectedStorageId: string | null };
-  storage: Pick<StorageExecutor, "deleteFiles" | "listTree"> | null;
+  storage: Pick<QuarkStorageExecutor, "deleteFiles" | "listTree" | "getDirectoryLocation" | "removeDirectory"> | null;
   protectedDirectories: ReadonlySet<string>;
   now: Date;
+}
+
+function isProtectedDirectory(id: string, protectedDirectories: ReadonlySet<string>): boolean {
+  return id.trim() === "0" || protectedDirectories.has(id.trim());
 }
 
 export function hasOwnedCleanupFiles(
@@ -331,9 +337,52 @@ export function hasOwnedCleanupFiles(
 ): boolean {
   return files.length > 0 && !files.some((file) =>
     !file.fileId || !file.directoryId || file.fileId === file.directoryId ||
-    protectedDirectories.has(file.directoryId) || protectedDirectories.has(file.fileId),
+    isProtectedDirectory(file.directoryId, protectedDirectories) || isProtectedDirectory(file.fileId, protectedDirectories),
   ) && states.every((state) => !state.episodes.some((episode) => episode.obtained) ||
     files.some((file) => file.seasonNumber === state.season.seasonNumber));
+}
+
+function isWorkFolder(name: string, title: MediaTitle): boolean {
+  if (title.tmdbId === null) return title.anilistId != null && name.endsWith(` {anilist-${title.anilistId}}`);
+  return tmdbIdFromMediaLibraryFolderName(name) === title.tmdbId ||
+    name === legacyMediaLibraryFolderName(title) ||
+    name === legacyMediaLibraryFolderName({ ...title, title: storageTitleName(title.title) });
+}
+
+async function pruneEmptyQuarkDirectories(
+  storage: NonNullable<QuarkCleanupContext["storage"]>,
+  directoryIds: Iterable<string>,
+  states: TrackedSeasonState[],
+  protectedDirectories: ReadonlySet<string>,
+): Promise<void> {
+  const title = states[0]!.title;
+  const seasons = new Map(states.map(({ season }) => [season.storageDirectoryId, season.seasonNumber]));
+  const workParents = new Set<string>();
+  for (const directoryId of directoryIds) {
+    if (isProtectedDirectory(directoryId, protectedDirectories)) continue;
+    try {
+      const season = title.type === "movie" ? undefined : seasons.get(directoryId);
+      const location = season === undefined ? undefined : await storage.getDirectoryLocation(directoryId);
+      const { removed } = await storage.removeDirectory(directoryId, {
+        onlyIfEmpty: true,
+        ...(location ? { expectedParentId: location.parentId } : {}),
+      });
+      if (removed && location && /^Season \d+$/.test(location.name)) workParents.add(location.parentId);
+    } catch (error) {
+      console.warn(`[media-retention] could not prune Quark directory ${directoryId}`, error);
+    }
+  }
+  // All season directories are processed before checking their common parent.
+  for (const directoryId of workParents) {
+    if (isProtectedDirectory(directoryId, protectedDirectories)) continue;
+    try {
+      const { name, parentId } = await storage.getDirectoryLocation(directoryId);
+      if (parentId === "0" || !protectedDirectories.has(parentId) || !isWorkFolder(name, title)) continue;
+      await storage.removeDirectory(directoryId, { onlyIfEmpty: true, expectedParentId: parentId });
+    } catch (error) {
+      console.warn(`[media-retention] could not prune Quark work directory ${directoryId}`, error);
+    }
+  }
 }
 
 export type QuarkCleanupResult =
@@ -401,6 +450,9 @@ export async function cleanupQuarkWork(
       const { deleted } = await storage.deleteFiles({ directoryId, fileIds: present });
       if (present.some((id) => !deleted.includes(id))) throw new Error("Quark did not confirm every requested deletion");
       deletedFiles += present.length;
+    }
+    if (storage && byDirectory.size > 0) {
+      await pruneEmptyQuarkDirectories(storage, byDirectory.keys(), latest, input.protectedDirectories);
     }
     const lastSavedAt = completedAt ?? latestMediaDate(latest.map((state) => state.season.lastWorkCompletedAt));
     const result = await repository.untrackTitle(title.tmdbId, scope, title.type === "movie" ? "movie" : "tv",

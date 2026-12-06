@@ -58,6 +58,8 @@ describe("POST /api/library/:id/cleanup", () => {
           { providerFileId: "owned", path: "owned.mp4", sizeBytes: 100 },
           { providerFileId: "unrelated", path: "personal.mp4", sizeBytes: 100 },
         ]),
+        getDirectoryLocation: vi.fn().mockResolvedValue({ name: "Season 01", parentId: "ROOT" }),
+        removeDirectory: vi.fn().mockResolvedValue({ removed: false }),
         deleteFiles: vi.fn<StorageExecutor["deleteFiles"]>(async ({ fileIds }) => ({ deleted: fileIds })),
       };
       vi.mocked(agentApiGuard).mockResolvedValue({ accountId: scope.accountId });

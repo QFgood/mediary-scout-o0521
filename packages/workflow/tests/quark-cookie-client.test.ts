@@ -46,6 +46,15 @@ describe("QuarkCookieClient", () => {
     expect(requests[0]?.headers["Cookie"]).toBe("__uid=u");
   });
 
+  it.each([undefined, [null]])("refuses a malformed listing when checking for an empty directory", async (list) => {
+    const client = new QuarkCookieClient({
+      cookie: "__uid=u",
+      fetchJson: async () => ({ code: 0, data: { list } }),
+    });
+    await expect(client.listItems({ directoryId: "target", size: 1, requireValidList: true }))
+      .rejects.toThrow("malformed directory listing");
+  });
+
   it("createFolder posts to /file and returns the new fid", async () => {
     const requests: RecordedRequest[] = [];
     const client = new QuarkCookieClient({
