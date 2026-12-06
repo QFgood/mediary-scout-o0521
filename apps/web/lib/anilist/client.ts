@@ -58,7 +58,7 @@ export class AniListClient {
     const search = query.trim().replace(/\s+/g, " ").slice(0, 200);
     if (!search) return [];
     return this.cache.load(`search:${search}`, 15 * MINUTE, () => this.list(
-      `query ($search: String!) { Page(page: 1, perPage: 30) { media(search: $search, type: ANIME, isAdult: false, countryOfOrigin: "JP", sort: SEARCH_MATCH) { ${FIELDS} } } }`,
+      `query ($search: String!) { Page(page: 1, perPage: 30) { media(search: $search, type: ANIME, isAdult: false, countryOfOrigin: "JP", sort: SEARCH_MATCH) { ${FIELDS} relations { edges { relationType node { id format startDate { year } seasonYear title { native romaji english } } } } } } }`,
       { search },
     ));
   }

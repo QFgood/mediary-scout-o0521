@@ -7,6 +7,7 @@ import { getOwnerAccountId } from "../../../../lib/agent-api/owner";
 import { getAgentMediaSearchProvider } from "../../../../lib/agent-api/search";
 import { getAniListSearchView } from "../../../../lib/anilist/search";
 import { getAniListClient } from "../../../../lib/anilist/server-client";
+import { AniListClient } from "../../../../lib/anilist/client";
 import { GET } from "./route";
 
 vi.mock("next/server", async () => {
@@ -105,6 +106,59 @@ describe("GET /api/agent/search", () => {
     vi.mocked(getAniListSearchView).mockResolvedValue({ query: "Test", state: "provider_error", candidates: [] });
     expect((await GET(request({ query: "Test", source: "anilist" }))).status).toBe(502);
     expect(searchMedia).not.toHaveBeenCalled();
+  });
+
+  it.each([1, 2, 3])("folds SAKAMOTO DAYS without detail requests, with %s acquired seasons", async (acquired) => {
+    const entry = (id: number, name: string, format: string, year: number) => ({
+      id, type: "ANIME", isAdult: false, countryOfOrigin: "JP", title: { native: name, romaji: null, english: null },
+      description: null, coverImage: null, startDate: { year }, seasonYear: year, season: null,
+      episodes: 2, format, status: "FINISHED", popularity: null,
+    });
+    const first = entry(1, "SAKAMOTO DAYS", "TV", 2025);
+    const partTwo = entry(2, "SAKAMOTO DAYS 第 2 クール", "ONA", 2025);
+    const sequel = entry(3, "SAKAMOTO DAYS 第2期", "TV_SHORT", 2026);
+    const film = entry(4, "SAKAMOTO DAYS 劇場版", "MOVIE", 2026);
+    const fetch = vi.fn<typeof globalThis.fetch>(async (_url, init) => {
+      expect(JSON.parse(String(init?.body)).query).toContain("relations { edges { relationType node { id format startDate");
+      return Response.json({ data: { Page: { media: [
+        { ...sequel, relations: { edges: [{ relationType: "PREQUEL", node: partTwo }] } },
+        { ...film, relations: { edges: [{ relationType: "PREQUEL", node: first }] } },
+        { ...partTwo, relations: { edges: [{ relationType: "PREQUEL", node: first }] } },
+        { ...first, relations: { edges: [{ relationType: "SEQUEL", node: film }] } },
+      ] } } });
+    });
+    const real = await vi.importActual<typeof import("../../../../lib/anilist/search")>("../../../../lib/anilist/search");
+    vi.mocked(getAniListSearchView).mockImplementationOnce(real.getAniListSearchView);
+    vi.mocked(getAniListClient).mockResolvedValue(new AniListClient({ fetch }));
+    const repo = vi.mocked(getWorkflowRepository)();
+    const saved = "2026-02-03T00:00:00.000Z";
+    for (const [index, media] of [first, partTwo, sequel].entries()) {
+      const titleId = `anilist_anime_${media.id}`;
+      const seasonId = `${titleId}_s1`;
+      const date = index === 0 ? saved : "2026-01-01T00:00:00.000Z";
+      await repo.saveWorkflowRunSnapshot({ accountId: "owner",
+        title: { id: titleId, tmdbId: null, source: "anilist", anilistId: media.id, type: "anime", title: media.title.native,
+          originalTitle: media.title.native, year: media.seasonYear, aliases: [], anilistStatus: "FINISHED" },
+        season: { id: seasonId, mediaTitleId: titleId, seasonNumber: 1, status: "active", qualityPreference: "4K",
+          storageDirectoryId: "", totalEpisodes: 2, latestAiredEpisode: 2, latestAiredSource: "metadata" },
+        episodes: [1, 2].map((episode) => ({ trackedSeasonId: seasonId, episodeCode: `S01E0${episode}`, airDate: null, title: "",
+          obtained: index < acquired || (index === 1 && episode === 1), obtainedAt: date, airStatus: "aired", metadataStatus: "confirmed",
+          verifiedFileIds: [] })),
+        workflowRun: { id: titleId, kind: "type2_init", trackedSeasonId: seasonId, status: "succeeded",
+          startedAt: date, finishedAt: date, auditEvents: [] },
+        resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
+      });
+    }
+    const newest = "2026-03-01T00:00:00.000Z";
+    vi.spyOn(repo, "listMediaSaveHistory").mockResolvedValue([{ source: "anilist", externalId: "2", mediaType: "anime",
+      title: partTwo.title.native, lastSavedAt: newest, cleanedAt: "2026-04-01T00:00:00.000Z", completionVerified: 1 }]);
+    const response = await GET(request({ query: "SAKAMOTO DAYS", source: "anilist" }));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ items: [
+      { anilistId: 1, title: "SAKAMOTO DAYS", seasonCount: 3, libraryStatus: acquired === 3 ? "acquired" : "missing", lastSavedAt: newest },
+      { anilistId: 4, type: "movie", libraryStatus: "none", lastSavedAt: null },
+    ] });
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it("returns an empty list for a miss and rejects invalid type", async () => {

@@ -1,6 +1,6 @@
 import { createCompletionLookup } from "./library-completion";
 import {
-  isUserVisibleWorkflowKind, latestMediaDate, mediaIdentities, mediaIdentityKey,
+  isUserVisibleWorkflowKind, latestMediaDate, mediaIdentities, mediaIdentityKey, trackedSeasonProgress,
   type MediaIdentity, type TrackedSeasonState, type WorkflowRepository,
 } from "@media-track/workflow";
 
@@ -33,7 +33,7 @@ export async function loadLibrarySearch(repository: WorkflowRepository, accountI
       return identities;
     }).map(mediaIdentityKey));
   const completion = createCompletionLookup(repository, states);
-  return async (identity: MediaIdentity) => {
+  return async (identity: MediaIdentity, requireFullSeason = false) => {
     const key = mediaIdentityKey(identity);
     const records = statesByIdentity.get(key) ?? [];
     let missing = records.some(({ episodes }) => episodes.some((episode) => episode.airStatus === "aired" && !episode.obtained));
@@ -43,6 +43,14 @@ export async function loadLibrarySearch(repository: WorkflowRepository, accountI
       missing = runs.some((run) => run?.status === "failed" || run?.status === "no_coverage");
     }
     const completed = await Promise.all(records.map(completion));
+    if (requireFullSeason) {
+      const fullyObtained = records.some((state) => {
+        const progress = trackedSeasonProgress(state);
+        return progress.totalEpisodes > 0 && progress.obtainedCount >= progress.totalEpisodes && !progress.missingAired.length;
+      });
+      return { libraryStatus: fullyObtained ? "acquired" : acquiring.has(key) ? "acquiring" : missing || obtained ? "missing" : "none",
+        lastSavedAt: latestMediaDate([...completed, historyByIdentity.get(key)]) };
+    }
     const lastSavedAt = completed.filter((value): value is string => value !== null).sort().at(-1)
       ?? (records.length ? null : historyByIdentity.get(key) ?? null);
     return { libraryStatus: acquiring.has(key) ? "acquiring" : missing ? "missing" : obtained ? "acquired" : "none", lastSavedAt };
