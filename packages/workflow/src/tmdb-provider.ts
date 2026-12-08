@@ -226,6 +226,7 @@ interface TmdbSeasonDetails {
   episodes?: Array<{
     episode_number?: number;
     air_date?: string | null;
+    name?: string;
   }>;
 }
 
@@ -237,6 +238,7 @@ interface TmdbEpisodeGroupSummary {
 interface TmdbEpisodeGroupEpisode {
   order?: number;
   air_date?: string | null;
+  name?: string;
 }
 
 interface TmdbEpisodeGroupSubgroup {
@@ -513,6 +515,8 @@ export async function prepareTrackingTarget(input: TvTrackingTargetInput): Promi
       totalEpisodes,
       latestAiredEpisode,
       latestAiredSource,
+      broadcastSchedule: (seasonDetails.episodes ?? []).flatMap(({ episode_number, air_date, name }) =>
+        typeof episode_number === "number" && air_date ? [{ episodeNumber: episode_number, airDate: air_date, ...(name ? { title: name } : {}) }] : []),
       ...(seasonDetails.air_date ? { firstAirDate: seasonDetails.air_date } : {}),
     },
     // Quality preference NEVER enters the keyword (search-methodology law): it
@@ -548,7 +552,7 @@ async function seasonFromEpisodeGroupFallback(input: {
   }
   const episodes = [...selected[0]!.group.episodes]
     .sort((left, right) => (left.order ?? Number.MAX_SAFE_INTEGER) - (right.order ?? Number.MAX_SAFE_INTEGER))
-    .map((episode, index) => ({ episode_number: index + 1, air_date: episode.air_date ?? null }));
+    .map((episode, index) => ({ episode_number: index + 1, air_date: episode.air_date ?? null, ...(episode.name ? { name: episode.name } : {}) }));
   return { season_number: input.seasonNumber, episodes };
 }
 
@@ -798,6 +802,7 @@ function parseEpisodeGroupDetails(value: unknown): TmdbEpisodeGroupDetails {
                 return {
                   ...(episodeOrder === undefined ? {} : { order: episodeOrder }),
                   air_date: typeof episode["air_date"] === "string" ? episode["air_date"] : null,
+                  ...(typeof episode["name"] === "string" ? { name: episode["name"] } : {}),
                 };
               })
             : [],
@@ -979,16 +984,19 @@ function optionalSeasonSummary(value: Record<string, unknown>): {
 function optionalSeasonEpisode(value: Record<string, unknown>): {
   episode_number?: number;
   air_date?: string | null;
+  name?: string;
 } {
   const episode: {
     episode_number?: number;
     air_date?: string | null;
+    name?: string;
   } = {};
   const episodeNumber = optionalNumberValue(value["episode_number"]);
   if (episodeNumber !== undefined) {
     episode.episode_number = episodeNumber;
   }
   episode.air_date = typeof value["air_date"] === "string" ? value["air_date"] : null;
+  if (typeof value["name"] === "string") episode.name = value["name"];
   return episode;
 }
 

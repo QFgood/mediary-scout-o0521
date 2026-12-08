@@ -50,6 +50,7 @@ export function proxy(request: NextRequest): NextResponse {
     return NextResponse.next();
   }
   if (HANDLER_GUARDED_API_PREFIXES.some((prefix) => request.nextUrl.pathname.startsWith(prefix)) ||
+      request.nextUrl.pathname === "/api/library/schedule" ||
       /^\/api\/library\/[^/]+\/cleanup$/.test(request.nextUrl.pathname)) {
     return NextResponse.next();
   }

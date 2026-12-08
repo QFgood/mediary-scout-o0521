@@ -67,7 +67,7 @@ export class AniListClient {
     if (!Number.isSafeInteger(id) || id <= 0) throw new Error("AniList ID 无效。");
     return this.cache.load(`details:${id}`, 60 * MINUTE, async () => {
       const data = z.object({ Media: z.unknown().nullable() }).parse(await this.request(
-        `query ($id: Int!) { Media(id: $id, type: ANIME, isAdult: false) { ${FIELDS} relations { edges { relationType node { id format status episodes title { native romaji english } startDate { year } seasonYear } } } airingSchedule(notYetAired: false, perPage: 50) { nodes { episode airingAt } } } }`, { id },
+        `query ($id: Int!) { Media(id: $id, type: ANIME, isAdult: false) { ${FIELDS} relations { edges { relationType node { id format status episodes title { native romaji english } startDate { year } seasonYear } } } airingSchedule(perPage: 50) { nodes { episode airingAt } } upcomingSchedule: airingSchedule(notYetAired: true, perPage: 12) { nodes { episode airingAt } } } }`, { id },
       ));
       if (data.Media === null) return null;
       const media = mapAniListMedia(data.Media);
