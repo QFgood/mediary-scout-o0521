@@ -100,6 +100,9 @@ describe("TmdbMetadataProvider", () => {
         latestAiredEpisode: 14,
         latestAiredSource: "metadata",
         firstAirDate: "2026-06-01",
+        broadcastSchedule: Array.from({ length: 14 }, (_, index) => ({
+          episodeNumber: index + 1, airDate: `2026-06-${String(index + 1).padStart(2, "0")}`, title: `Episode ${index + 1}`,
+        })),
       },
       keyword: "翘楚",
     });

@@ -1,6 +1,8 @@
 import { z } from "zod";
 import type { UnifiedMedia } from "../metadata/types";
 
+const airingSchedule = z.object({ nodes: z.array(z.object({ episode: z.number().int().positive(), airingAt: z.number().int() })) }).nullable().optional();
+
 export const anilistMediaSchema = z.object({
   id: z.number().int().positive(),
   type: z.literal("ANIME"),
@@ -19,7 +21,8 @@ export const anilistMediaSchema = z.object({
   popularity: z.number().nonnegative().nullable(),
   nextAiringEpisode: z.object({ episode: z.number().int().positive(), airingAt: z.number().int() }).nullable().optional(),
   relations: z.object({ edges: z.array(z.unknown()) }).nullable().optional(),
-  airingSchedule: z.object({ nodes: z.array(z.object({ episode: z.number().int().positive(), airingAt: z.number().int() })) }).nullable().optional(),
+  airingSchedule,
+  upcomingSchedule: airingSchedule,
 });
 
 export type AniListMedia = z.infer<typeof anilistMediaSchema>;
@@ -70,7 +73,7 @@ export function mapAniListMedia(raw: unknown): AniListMetadata | null {
     }) } : {}),
     broadcastSeason: media.season, popularity: media.popularity,
     ...(media.nextAiringEpisode === undefined ? {} : { nextAiringEpisode: media.nextAiringEpisode }),
-    ...(media.airingSchedule ? { airingEpisodes: media.airingSchedule.nodes } : {}),
+    ...(media.airingSchedule || media.upcomingSchedule ? { airingEpisodes: [...media.airingSchedule?.nodes ?? [], ...media.upcomingSchedule?.nodes ?? []] } : {}),
   };
 }
 

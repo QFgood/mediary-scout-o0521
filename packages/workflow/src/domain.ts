@@ -103,6 +103,7 @@ export interface TrackedSeason {
   latestAiredEpisode: number;
   latestAiredSource: LatestAiredSource;
   firstAirDate?: string;
+  broadcastSchedule?: BroadcastEpisode[];
   acquiredAt?: string;
   createdAt?: string;
   updatedAt?: string;
@@ -134,6 +135,13 @@ export interface EpisodeState {
   obtainedAt?: string;
   metadataStatus: MetadataStatus;
   verifiedFileIds: string[];
+}
+
+export interface BroadcastEpisode {
+  episodeNumber: number;
+  airDate?: string;
+  airingAt?: string;
+  title?: string;
 }
 
 /** Live, cleaned agent progress written mid-run for the activity page's ticker +
@@ -538,6 +546,7 @@ export function reconcileVerifiedFiles(input: {
  */
 export interface AcquisitionSeasonScope {
   metadataOrigin?: TrackedSeason["metadataOrigin"];
+  broadcastSchedule?: BroadcastEpisode[];
   latestAiredSource?: LatestAiredSource;
   seasonNumber: number;
   totalEpisodes: number;

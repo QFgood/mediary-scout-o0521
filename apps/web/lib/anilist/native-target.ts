@@ -2,6 +2,15 @@ import { movieAnchorSeason, type PreparedTrackingTarget } from "@media-track/wor
 import type { AniListSeriesChain } from "./client";
 import type { AniListMetadata } from "./mapper";
 
+export function aniListBroadcastSchedule(media: AniListMetadata) {
+  const byEpisode = new Map<number, string>();
+  for (const { episode, airingAt } of [...media.airingEpisodes ?? [], ...(media.nextAiringEpisode ? [media.nextAiringEpisode] : [])]) {
+    const date = new Date(airingAt * 1000);
+    if (airingAt > 0 && Number.isFinite(date.getTime())) byEpisode.set(episode, date.toISOString());
+  }
+  return [...byEpisode].map(([episodeNumber, airingAt]) => ({ episodeNumber, airingAt }));
+}
+
 export type NativeAniListTarget =
   | { supported: true; target: PreparedTrackingTarget }
   | { supported: false; reason: string };
@@ -48,6 +57,7 @@ export function prepareNativeAniListTarget(media: AniListMetadata, now = Date.no
     season: {
       id: `${id}_s1`, mediaTitleId: id, seasonNumber: 1, status: "active", qualityPreference: "4K",
       storageDirectoryId: "", totalEpisodes: count, latestAiredEpisode: latest, latestAiredSource: knownSchedule ? "metadata" : "unknown",
+      broadcastSchedule: aniListBroadcastSchedule(media),
     },
     keyword: media.title.trim(),
   } };

@@ -4,7 +4,7 @@ import { isAgentMemoryEnabled } from "./agent-memory-server";
 import { getAniListClient } from "./anilist/server-client";
 import { getServiceProxyFetch } from "./service-proxy";
 import { getAniListAcquisitionTarget } from "./anilist/task";
-import { prepareAniListSeriesSeason, prepareNativeAniListTarget } from "./anilist/native-target";
+import { aniListBroadcastSchedule, prepareAniListSeriesSeason, prepareNativeAniListTarget } from "./anilist/native-target";
 import { parseAniListCandidateId } from "./metadata/task-adapter";
 import { cache } from "react";
 import {
@@ -24,6 +24,7 @@ import {
   DEFAULT_JEV_BASE_URL,
   type JevJudge,
   createTmdbMetadataProvider,
+  cacheBroadcastSchedule,
   TMDB_DIRECT_BASE_URL,
   type TmdbAccess,
   episodeCode,
@@ -2282,6 +2283,10 @@ function seasonMetadataSync(): SeasonMetadataSync | undefined {
       if (!anilistId) throw new Error("Missing AniList metadata identity");
       const media = await (await getAniListClient(accountId)).details(anilistId);
       if (!media) throw new Error("AniList title no longer available");
+      if (media.mediaType === "anime") {
+        await cacheBroadcastSchedule(getWorkflowRepository(), accountId ?? await getCurrentAccountId(),
+          { tmdbId: null, anilistId }, { seasonNumber, broadcastSchedule: aniListBroadcastSchedule(media) });
+      }
       const native = prepareNativeAniListTarget(media);
       if (!native.supported) throw new Error(native.reason);
       if (native.target.title.type === "movie") return { latestAiredEpisode: 1, totalEpisodes: 1, title: native.target.title };
@@ -2301,6 +2306,7 @@ function seasonMetadataSync(): SeasonMetadataSync | undefined {
       qualityPreference: defaultQuality(),
       metadataProvider: createTmdbMetadataProvider(await getTmdbAccesses(getAccountScopedSettings(accountId ?? await getCurrentAccountId()))),
     });
+    await cacheBroadcastSchedule(getWorkflowRepository(), accountId ?? await getCurrentAccountId(), target.title, target.season);
     return {
       latestAiredEpisode: target.season.latestAiredEpisode,
       totalEpisodes: target.season.totalEpisodes,

@@ -14,6 +14,7 @@ import {
 } from "./media-library-folder.js";
 import type { StorageExecutor } from "./ports.js";
 import type { WorkflowRepository } from "./repository.js";
+import { cacheBroadcastSchedule } from "./broadcast-schedule.js";
 
 export type TrackingInitializationRequestStatus = "already_running" | "already_tracked" | "queued" | "completed";
 
@@ -121,6 +122,7 @@ export async function queueTrackingInitialization(input: {
     };
   }
 
+  await cacheBroadcastSchedule(input.repository, input.accountId, input.title, input.season);
   return {
     status: "queued",
     titleId: input.title.id,
@@ -253,6 +255,7 @@ export async function queueSeriesInitialization(input: {
   if (reservation.status === "already_has_episode_state") {
     return { status: "already_tracked", titleId: input.title.id, workflowRunId: null };
   }
+  await Promise.all(input.seasons.map((season) => cacheBroadcastSchedule(input.repository, input.accountId, input.title, season)));
   return { status: "queued", titleId: input.title.id, workflowRunId };
 }
 
