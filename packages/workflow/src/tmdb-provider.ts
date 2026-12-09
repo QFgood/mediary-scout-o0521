@@ -1,4 +1,5 @@
 import type {
+  BroadcastEpisode,
   LatestAiredSource,
   MediaTitle,
   MediaType,
@@ -22,6 +23,7 @@ export interface TmdbFetchInit {
   /** Per-hop timeout the access chain picked for this access (direct = fail-fast,
    *  proxy = patient). defaultFetchJson honors it; injected fetchJson may ignore. */
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export type TmdbFetchJson = (url: string, init: TmdbFetchInit) => Promise<unknown>;
@@ -77,6 +79,7 @@ async function fetchViaAccessChain(
   query: Record<string, string>,
   fetchJson: TmdbFetchJson,
   deadAccesses?: Set<string>,
+  signal?: AbortSignal,
 ): Promise<unknown> {
   let lastError: unknown = new Error("no TMDB access configured");
   let sawTimeout = false;
@@ -89,6 +92,7 @@ async function fetchViaAccessChain(
     (error instanceof Error && error.name === "TimeoutError") || /timeout/i.test(String(error));
   const tryOnce = async (list: TmdbAccess[]): Promise<{ ok: true; value: unknown } | { ok: false }> => {
     for (const access of list) {
+      signal?.throwIfAborted();
       const url = `${access.baseURL}/${path}?${new URLSearchParams(query).toString()}`;
       const headers: Record<string, string> = { "Content-Type": "application/json;charset=utf-8" };
       if (access.readToken !== undefined) {
@@ -104,15 +108,15 @@ async function fetchViaAccessChain(
         ? TMDB_DIRECT_TIMEOUT_MS
         : TMDB_PROXY_TIMEOUT_MS;
       try {
-        const value = await (access.fetchImpl
-          ? defaultFetchJson(url, { method: "GET", headers, timeoutMs }, access.fetchImpl)
-          : fetchJson(url, { method: "GET", headers, timeoutMs }));
+        const init = { method: "GET" as const, headers, timeoutMs, ...(signal ? { signal } : {}) };
+        const value = await (access.fetchImpl ? defaultFetchJson(url, init, access.fetchImpl) : fetchJson(url, init));
         // Self-heal: a hop that answers is not dead — clear any stale mark so
         // later calls go straight through instead of relying on the all-dead
         // retry fallback.
         deadAccesses?.delete(accessKey(access));
         return { ok: true, value };
       } catch (error) {
+        signal?.throwIfAborted();
         lastError = error;
         const notFound = error instanceof TmdbHttpError && error.status === 404;
         if (!notFound) {
@@ -287,11 +291,11 @@ export class TmdbMetadataProvider {
     );
   }
 
-  async getTvSeason(tmdbId: number, seasonNumber: number): Promise<TmdbSeasonDetails> {
+  async getTvSeason(tmdbId: number, seasonNumber: number, signal?: AbortSignal): Promise<TmdbSeasonDetails> {
     return parseSeasonDetails(
       await this.get(`tv/${tmdbId}/season/${seasonNumber}`, {
         language: this.language,
-      }),
+      }, signal),
     );
   }
 
@@ -315,8 +319,8 @@ export class TmdbMetadataProvider {
     return parseMovieDetails(await this.get(`movie/${tmdbId}`, { language: this.language }));
   }
 
-  private async get(path: string, query: Record<string, string>): Promise<unknown> {
-    return fetchViaAccessChain(this.accesses, path, query, this.fetchJson, this.deadAccesses);
+  private async get(path: string, query: Record<string, string>, signal?: AbortSignal): Promise<unknown> {
+    return fetchViaAccessChain(this.accesses, path, query, this.fetchJson, this.deadAccesses, signal);
   }
 }
 
@@ -447,6 +451,12 @@ function finalCatalog(details: TmdbTvDetails): Pick<MediaTitle, "finalSeasonEpis
   return { finalSeasonEpisodes: catalog as Record<number, number> };
 }
 
+export function tmdbBroadcastSchedule(season: TmdbSeasonDetails): BroadcastEpisode[] {
+  return (season.episodes ?? []).flatMap(({ episode_number, air_date, name }) =>
+    episode_number !== undefined && Number.isSafeInteger(episode_number) && episode_number > 0 && air_date
+      ? [{ episodeNumber: episode_number, airDate: air_date, ...(name ? { title: name } : {}) }] : []);
+}
+
 export async function prepareTrackingTarget(input: TvTrackingTargetInput): Promise<PreparedTrackingTarget> {
   const [detailsResult, seasonResult] = await Promise.allSettled([
     input.metadataProvider.getTvDetails(input.tmdbId),
@@ -515,8 +525,7 @@ export async function prepareTrackingTarget(input: TvTrackingTargetInput): Promi
       totalEpisodes,
       latestAiredEpisode,
       latestAiredSource,
-      broadcastSchedule: (seasonDetails.episodes ?? []).flatMap(({ episode_number, air_date, name }) =>
-        typeof episode_number === "number" && air_date ? [{ episodeNumber: episode_number, airDate: air_date, ...(name ? { title: name } : {}) }] : []),
+      broadcastSchedule: tmdbBroadcastSchedule(seasonDetails),
       ...(seasonDetails.air_date ? { firstAirDate: seasonDetails.air_date } : {}),
     },
     // Quality preference NEVER enters the keyword (search-methodology law): it
@@ -688,10 +697,11 @@ const TMDB_DIRECT_TIMEOUT_MS = 4500;
 const TMDB_PROXY_TIMEOUT_MS = 12000;
 
 async function defaultFetchJson(url: string, init: TmdbFetchInit, fetchImpl: typeof fetch = fetch): Promise<unknown> {
+  const timeout = AbortSignal.timeout(init.timeoutMs ?? TMDB_DIRECT_TIMEOUT_MS);
   const response = await fetchImpl(url, {
     method: init.method,
     headers: init.headers,
-    signal: AbortSignal.timeout(init.timeoutMs ?? TMDB_DIRECT_TIMEOUT_MS),
+    signal: init.signal ? AbortSignal.any([timeout, init.signal]) : timeout,
   });
   if (!response.ok) {
     throw new TmdbHttpError(`TMDB request failed with HTTP ${response.status}`, response.status);

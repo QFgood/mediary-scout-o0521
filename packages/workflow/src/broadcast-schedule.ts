@@ -12,7 +12,7 @@ export async function cacheBroadcastSchedule(repository: WorkflowRepository, acc
   if (!season.broadcastSchedule || (title.tmdbId === null && !title.anilistId && !season.metadataOrigin)) return;
   const key = broadcastScheduleKey(title, season.seasonNumber, season.metadataOrigin?.anilistId);
   try {
-    await repository.setAccountSetting(accountId ?? DEFAULT_ACCOUNT_ID, key, JSON.stringify(season.broadcastSchedule));
+    await repository.setAccountSetting(accountId ?? DEFAULT_ACCOUNT_ID, key, JSON.stringify({ fetchedAt: new Date().toISOString(), episodes: season.broadcastSchedule }));
   } catch (error) {
     console.warn(`[broadcast] could not store ${key}`, error);
   }

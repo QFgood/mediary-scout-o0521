@@ -5,9 +5,9 @@ export class AniListCache {
 
   constructor(private readonly now: () => number = Date.now, private readonly limit = 256) {}
 
-  async load<T>(key: string, ttlMs: number, load: () => Promise<T>, staleMs = 0): Promise<T> {
+  async load<T>(key: string, ttlMs: number, load: () => Promise<T>, staleMs = 0, refresh = false): Promise<T> {
     const entry = this.values.get(key);
-    if (entry && entry.freshUntil > this.now()) return structuredClone(entry.value) as T;
+    if (!refresh && entry && entry.freshUntil > this.now()) return structuredClone(entry.value) as T;
     const inFlight = this.pending.get(key);
     if (inFlight) return structuredClone(await inFlight) as T;
     const request = (async () => {

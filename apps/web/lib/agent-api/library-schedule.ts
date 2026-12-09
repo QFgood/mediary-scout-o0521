@@ -1,10 +1,17 @@
-import { broadcastScheduleKey, episodeCode, type BroadcastEpisode, type WorkflowRepository } from "@media-track/workflow";
+import { broadcastScheduleKey, cacheBroadcastSchedule, createTmdbMetadataProvider, episodeCode, seasonReleaseStatus,
+  tmdbBroadcastSchedule, type BroadcastEpisode, type TrackedSeasonState } from "@media-track/workflow";
 import { connection, NextResponse, type NextRequest } from "next/server";
-import { getWorkflowRepository } from "../workflow-runtime";
+import { aniListBroadcastSchedule } from "../anilist/native-target";
+import { getAniListClient } from "../anilist/server-client";
+import { getAccountScopedSettings, getTmdbAccesses, getWorkflowRepository } from "../workflow-runtime";
 import { agentApiGuard } from "./guard";
 import { getOwnerAccountId } from "./owner";
 
 const DAY = 86_400_000;
+const CACHE_TTL = 6 * 60 * 60_000;
+const MAX_FETCHES = 3;
+const activeFetches = new Set<Promise<void>>();
+const inFlight = new Map<string, Promise<BroadcastEpisode[] | null>>();
 const dateKey = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 const weekday = (ms: number) => new Date(ms).getUTCDay() || 7;
 
@@ -40,13 +47,43 @@ type ScheduleItem = {
   airStatus: "aired" | "today" | "upcoming";
 };
 
-function parseCache(raw: string | null): BroadcastEpisode[] | null {
+function parseCache(raw: string | null): { episodes: BroadcastEpisode[]; fetchedAt: number } | null {
   if (raw === null) return null;
   try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return null;
-    return parsed.filter((item): item is BroadcastEpisode => item != null && Number.isSafeInteger(item.episodeNumber) && item.episodeNumber > 0);
+    const parsed = JSON.parse(raw) as { episodes?: unknown; fetchedAt?: string } | unknown[] | null;
+    const episodes = Array.isArray(parsed) ? parsed : parsed?.episodes;
+    if (!Array.isArray(episodes)) return null;
+    return {
+      episodes: episodes.filter((item): item is BroadcastEpisode => item != null && Number.isSafeInteger(item.episodeNumber) && item.episodeNumber > 0),
+      fetchedAt: Array.isArray(parsed) ? NaN : Date.parse(parsed?.fetchedAt ?? ""),
+    };
   } catch { return null; }
+}
+
+function needsMetadata(state: TrackedSeasonState, cached: BroadcastEpisode[], now: Date): boolean {
+  if (seasonReleaseStatus(state, now) !== "completed") return true;
+  const cutoff = now.getTime() - 30 * DAY;
+  const { title, season, episodes } = state;
+  const dates = [season.firstAirDate ?? title.seasonAirDates?.[season.seasonNumber],
+    ...episodes.map((episode) => episode.airDate), ...cached.map((episode) => episode.airingAt ?? episode.airDate)]
+    .map((date) => Date.parse(date ?? "")).filter(Number.isFinite);
+  if (dates.length) return Math.max(...dates) >= cutoff;
+  const year = season.metadataOrigin?.year ?? (season.seasonNumber <= 1 ? title.year : 0);
+  return !year || year >= new Date(cutoff).getUTCFullYear();
+}
+
+function backfill(key: string, load: () => Promise<BroadcastEpisode[]>): Promise<BroadcastEpisode[] | null> {
+  const existing = inFlight.get(key);
+  if (existing) return existing;
+  const request = (async () => {
+    while (activeFetches.size >= MAX_FETCHES) await Promise.race(activeFetches);
+    const result = load().catch(() => null);
+    const settled = result.then(() => {}).finally(() => activeFetches.delete(settled));
+    activeFetches.add(settled);
+    return result;
+  })().finally(() => inFlight.delete(key));
+  inFlight.set(key, request);
+  return request;
 }
 
 export async function readLibrarySchedule(request: NextRequest) {
@@ -56,26 +93,54 @@ export async function readLibrarySchedule(request: NextRequest) {
     if (access instanceof NextResponse) return access;
     const accountId = access.accountId ?? await getOwnerAccountId();
     const params = request.nextUrl.searchParams;
-    const range = readRange(params, new Date());
+    const now = new Date();
+    const range = readRange(params, now);
     if (!range) return NextResponse.json({ ok: false, error: "排期日期或时区无效，日期范围最多 31 天" }, { status: 400 });
     const repository = getWorkflowRepository();
     const states = await repository.listTrackedSeasonStates({ accountId, connectedStorageId: params.get("storageId") || null });
-    const cache = new Map<string, ReturnType<WorkflowRepository["getAccountSetting"]>>();
+    const schedules = new Map<string, Promise<BroadcastEpisode[]>>();
+    const refresh = params.get("refresh") === "1";
+    let tmdb: Promise<ReturnType<typeof createTmdbMetadataProvider>> | undefined;
+    let aniList: ReturnType<typeof getAniListClient> | undefined;
+    async function loadSchedule(state: TrackedSeasonState, key: string) {
+      const { title, season } = state;
+      const cached = parseCache(await repository.getAccountSetting(accountId, key).catch(() => null));
+      const local = cached?.episodes ?? season.broadcastSchedule ?? [];
+      const fresh = cached && now.getTime() - cached.fetchedAt < CACHE_TTL;
+      const aniListId = season.metadataOrigin?.anilistId ?? title.anilistId;
+      if ((!refresh && fresh) || !needsMetadata(state, local, now) || (title.tmdbId === null && !aniListId)) return local;
+      return await backfill(JSON.stringify([accountId, key]), async () => {
+        const signal = AbortSignal.timeout(15_000);
+        let episodes: BroadcastEpisode[];
+        if (title.tmdbId !== null) {
+          tmdb ??= getTmdbAccesses(getAccountScopedSettings(accountId, repository)).then((accesses) => createTmdbMetadataProvider(accesses));
+          episodes = tmdbBroadcastSchedule(await (await tmdb).getTvSeason(title.tmdbId, season.seasonNumber, signal));
+        } else {
+          aniList ??= getAniListClient(accountId);
+          const media = await (await aniList).details(aniListId!, { refresh: true, signal });
+          if (!media) throw new Error("AniList metadata unavailable");
+          episodes = aniListBroadcastSchedule(media);
+        }
+        await cacheBroadcastSchedule(repository, accountId, title, { ...season, broadcastSchedule: episodes });
+        return episodes;
+      }) ?? local;
+    }
     const days = Array.from({ length: (range.end - range.start) / DAY + 1 }, (_, index) => {
       const ms = range.start + index * DAY;
       return { date: dateKey(ms), weekday: weekday(ms), items: [] as ScheduleItem[] };
     });
     const byDate = new Map(days.map((day) => [day.date, day.items]));
-    await Promise.all(states.map(async ({ title, season, episodes, connectedStorageId }) => {
+    await Promise.all(states.map(async (work) => {
+      const { title, season, episodes, connectedStorageId } = work;
       const mediaType = title.type;
       if (mediaType !== "tv" && mediaType !== "anime") return;
       const metadataSource = title.tmdbId === null ? "anilist" : "tmdb";
       const seasonNumber = season.seasonNumber;
       const key = broadcastScheduleKey(title, seasonNumber, season.metadataOrigin?.anilistId);
-      let pending = cache.get(key);
+      let pending = schedules.get(key);
       if (!pending) {
-        pending = repository.getAccountSetting(accountId, key);
-        cache.set(key, pending);
+        pending = loadSchedule(work, key);
+        schedules.set(key, pending);
       }
       const tracked = new Map(episodes.map((episode) => [episode.episodeCode, episode]));
       const schedule = new Map<number, BroadcastEpisode>();
@@ -86,11 +151,12 @@ export async function readLibrarySchedule(request: NextRequest) {
           schedule.set(episodeNumber, { episodeNumber, airDate: episode.airDate });
         }
       }
-      for (const episode of parseCache(await pending) ?? season.broadcastSchedule ?? []) {
+      for (const episode of await pending) {
         schedule.set(episode.episodeNumber, { ...schedule.get(episode.episodeNumber), ...episode });
       }
       const poster = title.posterPath;
       const posterUrl = poster?.startsWith("/") ? `https://image.tmdb.org/t/p/w342${poster}` : poster?.startsWith("https://") ? poster : null;
+      const completed = seasonReleaseStatus(work, now) === "completed";
       for (const episode of schedule.values()) {
         const instant = metadataSource === "anilist" && typeof episode.airingAt === "string" ? Date.parse(episode.airingAt) : NaN;
         const exact = Number.isFinite(instant);
@@ -107,7 +173,8 @@ export async function readLibrarySchedule(request: NextRequest) {
           mediaType, metadataSource, seasonNumber, episodeNumber: episode.episodeNumber, episodeCode: code,
           ...(episodeTitle ? { episodeTitle } : {}), airDate, airingAt: exact ? new Date(instant).toISOString() : null,
           airTime: local?.slice(11, 16) ?? null, obtained: state?.obtained === true,
-          airStatus: airDate === range.today ? "today" : airDate < range.today ? "aired" : "upcoming",
+          airStatus: airDate < range.today || (airDate === range.today && completed && (!exact || instant <= now.getTime()))
+            ? "aired" : airDate === range.today ? "today" : "upcoming",
         });
       }
     }));
