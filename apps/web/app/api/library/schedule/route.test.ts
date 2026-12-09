@@ -1,15 +1,18 @@
-import { cacheBroadcastSchedule, episodeCode, InMemoryWorkflowRepository, type BroadcastEpisode, type MediaTitle } from "@media-track/workflow";
+import { broadcastScheduleKey, cacheBroadcastSchedule, episodeCode, InMemoryWorkflowRepository, type BroadcastEpisode, type MediaTitle } from "@media-track/workflow";
 import { NextRequest, NextResponse } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { agentApiGuard } from "../../../../lib/agent-api/guard";
 import { getOwnerAccountId } from "../../../../lib/agent-api/owner";
-import { getWorkflowRepository } from "../../../../lib/workflow-runtime";
+import { getAccountScopedSettings, getTmdbAccesses, getWorkflowRepository } from "../../../../lib/workflow-runtime";
+import { getAniListClient } from "../../../../lib/anilist/server-client";
+import { AniListClient } from "../../../../lib/anilist/client";
 import { GET } from "./route";
 
 vi.mock("next/server", async (load) => ({ ...await load<typeof import("next/server")>(), connection: async () => {} }));
 vi.mock("../../../../lib/agent-api/guard", () => ({ agentApiGuard: vi.fn() }));
 vi.mock("../../../../lib/agent-api/owner", () => ({ getOwnerAccountId: vi.fn() }));
-vi.mock("../../../../lib/workflow-runtime", () => ({ getWorkflowRepository: vi.fn() }));
+vi.mock("../../../../lib/workflow-runtime", () => ({ getWorkflowRepository: vi.fn(), getAccountScopedSettings: vi.fn(), getTmdbAccesses: vi.fn() }));
+vi.mock("../../../../lib/anilist/server-client", () => ({ getAniListClient: vi.fn() }));
 
 const accountId = "owner";
 const now = "2026-12-09T08:00:00.000Z";
@@ -17,18 +20,27 @@ const request = (query = "tzOffset=480") => new NextRequest("https://scout.test/
 
 describe("GET /api/library/schedule", () => {
   let repository: InMemoryWorkflowRepository;
+  const tmdbFetch = vi.fn<typeof fetch>();
+  const aniListClient = new AniListClient();
+  const details = vi.spyOn(aniListClient, "details");
   beforeEach(() => {
+    vi.clearAllMocks();
+    tmdbFetch.mockResolvedValue(Response.json({ season_number: 1, episodes: [] }));
+    details.mockResolvedValue(null);
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date(now));
     vi.mocked(agentApiGuard).mockResolvedValue({ accountId: null });
     vi.mocked(getOwnerAccountId).mockResolvedValue(accountId);
     repository = new InMemoryWorkflowRepository();
     vi.mocked(getWorkflowRepository).mockReturnValue(repository);
+    vi.mocked(getAccountScopedSettings).mockReturnValue({ getSetting: async () => null, getOwnSetting: async () => null });
+    vi.mocked(getTmdbAccesses).mockResolvedValue([{ baseURL: "https://tmdb.test", fetchImpl: tmdbFetch }]);
+    vi.mocked(getAniListClient).mockResolvedValue(aniListClient);
   });
   afterEach(() => vi.useRealTimers());
 
-  async function track(title: MediaTitle, schedule: BroadcastEpisode[], { seasonNumber = 1, localDate = null, storageId = "drive" }: {
-    seasonNumber?: number; localDate?: string | null; storageId?: string;
+  async function track(title: MediaTitle, schedule: BroadcastEpisode[] | undefined, { seasonNumber = 1, localDate = null, storageId = "drive", obtained = true }: {
+    seasonNumber?: number; localDate?: string | null; storageId?: string; obtained?: boolean;
   } = {}) {
     const id = `${title.id}_s${seasonNumber}`;
     const season = {
@@ -40,15 +52,76 @@ describe("GET /api/library/schedule", () => {
       workflowRun: { id: `run-${id}`, kind: "type2_init", status: "succeeded", trackedSeasonId: id,
         startedAt: now, finishedAt: now, auditEvents: [] },
       episodes: [{ trackedSeasonId: id, episodeCode: episodeCode(seasonNumber, 1), title: "", airDate: localDate,
-        obtained: true, verifiedFileIds: [], metadataStatus: "confirmed", airStatus: "aired" }],
+        obtained, verifiedFileIds: [], metadataStatus: "confirmed", airStatus: "aired" }],
       resourceSnapshots: [], decisions: [], transferAttempts: [], notifications: [],
     });
-    await cacheBroadcastSchedule(repository, accountId, title, { seasonNumber, broadcastSchedule: schedule });
+    if (schedule) await cacheBroadcastSchedule(repository, accountId, title, { seasonNumber, broadcastSchedule: schedule });
   }
 
   const tmdb: MediaTitle = { id: "tmdb_tv_42", tmdbId: 42, title: "剧集", originalTitle: "", type: "tv", year: 2026, aliases: [], posterPath: "/tmdb.jpg" };
   const anilist: MediaTitle = { id: "anilist_anime_75", tmdbId: null, anilistId: 75, source: "anilist",
     title: "动漫", originalTitle: "", type: "anime", year: 2026, aliases: [], posterPath: "https://cdn.example/anime.jpg" };
+
+  it("backfills legacy tracked seasons from both providers, persists dates, and refreshes only after TTL or on demand", async () => {
+    await track(tmdb, undefined);
+    await track(anilist, undefined);
+    tmdbFetch.mockImplementation(async () => Response.json({ season_number: 1,
+      episodes: [{ episode_number: 1, air_date: "2026-12-09", name: "单集名" }] }));
+    details.mockResolvedValue({ source: "anilist", anilistId: 75, title: "动漫", originalTitle: "", aliases: [],
+      mediaType: "anime", year: 2026, posterUrl: null, overview: "", episodeCount: 2,
+      airingEpisodes: [{ episode: 1, airingAt: Date.parse(now) / 1000 }],
+      nextAiringEpisode: { episode: 2, airingAt: Date.parse("2026-12-10T12:00:00.000Z") / 1000 } });
+
+    const first = await GET(request());
+    expect(first.status).toBe(200);
+    const body = await first.json();
+    expect(body.days[2].items).toMatchObject([{ metadataSource: "anilist", airTime: "16:00" }, { metadataSource: "tmdb", episodeTitle: "单集名" }]);
+    expect(body.days[3].items).toMatchObject([{ metadataSource: "anilist", episodeNumber: 2, airTime: "20:00" }]);
+    for (const title of [tmdb, anilist]) {
+      const raw = await repository.getAccountSetting(accountId, broadcastScheduleKey(title, 1));
+      expect(JSON.parse(raw!)).toMatchObject({ fetchedAt: now, episodes: expect.any(Array) });
+    }
+    expect(await (await GET(request())).json()).toEqual(body);
+    expect(tmdbFetch).toHaveBeenCalledTimes(1);
+    expect(details).toHaveBeenCalledTimes(1);
+    expect((await GET(request("tzOffset=480&refresh=1"))).status).toBe(200);
+    expect(tmdbFetch).toHaveBeenCalledTimes(2);
+    expect(details).toHaveBeenLastCalledWith(75, expect.objectContaining({ refresh: true }));
+    vi.setSystemTime(new Date("2026-12-09T14:01:00.000Z"));
+    expect((await GET(request())).status).toBe(200);
+    expect(tmdbFetch).toHaveBeenCalledTimes(3);
+    expect(details).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps recent completed broadcasts and other works when a provider fails, skipping old completed seasons", async () => {
+    await track({ ...tmdb, tmdbStatus: "Ended" }, undefined, { localDate: "2026-12-08", obtained: false });
+    await track({ ...tmdb, id: "old-tv", tmdbId: 11, tmdbStatus: "Ended" }, undefined, { localDate: "2025-09-01" });
+    await track(anilist, [{ episodeNumber: 1, airingAt: now }]);
+    tmdbFetch.mockRejectedValue(new Error("network unavailable"));
+    const response = await GET(request());
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.days[1].items).toMatchObject([{ metadataSource: "tmdb", airStatus: "aired", obtained: false }]);
+    expect(body.days[2].items).toMatchObject([{ metadataSource: "anilist", obtained: true }]);
+    expect(tmdbFetch).toHaveBeenCalledTimes(1);
+    expect(details).not.toHaveBeenCalled();
+  });
+
+  it("shares concurrent backfills and limits upstream work to three requests", async () => {
+    for (const tmdbId of [1, 2, 3, 4, 5]) await track({ ...tmdb, id: `tv-${tmdbId}`, tmdbId }, undefined);
+    let active = 0;
+    let peak = 0;
+    tmdbFetch.mockImplementation(async () => {
+      peak = Math.max(peak, ++active);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      active--;
+      return Response.json({ season_number: 1, episodes: [{ episode_number: 1, air_date: "2026-12-09" }] });
+    });
+    const responses = await Promise.all([GET(request()), GET(request())]);
+    for (const response of responses) expect((await response.json()).days[2].items).toHaveLength(5);
+    expect(tmdbFetch).toHaveBeenCalledTimes(5);
+    expect(peak).toBe(3);
+  });
 
   it("uses stored TMDB dates and AniList times, with a fallback for legacy dates and an empty day", async () => {
     await track(tmdb, [{ episodeNumber: 1, airDate: "2026-12-09", title: "单集名" }], { seasonNumber: 2 });

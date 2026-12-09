@@ -136,6 +136,10 @@ describe("AniList API", () => {
     const transport = vi.fn<typeof fetch>(async () => Response.json({ data: { Media: rawMedia } }));
     const client = new AniListClient({ fetch: transport });
     expect((await client.details(123))?.anilistId).toBe(123);
+    await client.details(123);
+    expect(transport).toHaveBeenCalledTimes(1);
+    await client.details(123, { refresh: true });
+    expect(transport).toHaveBeenCalledTimes(2);
     await expect(client.details(-1)).rejects.toThrow("ID");
     await expect(client.details(124)).rejects.toThrow("无效");
     const search = vi.fn(async () => []);

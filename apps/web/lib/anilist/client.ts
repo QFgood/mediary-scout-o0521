@@ -31,12 +31,13 @@ export class AniListClient {
     this.endpoint = normalizeAniListApiUrl(options.endpoint ?? DEFAULT_ANILIST_API_URL);
   }
 
-  private async request(query: string, variables: Record<string, unknown>): Promise<unknown> {
+  private async request(query: string, variables: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     const now = this.options.now ?? Date.now;
     if (now() < this.retryAfter) throw new Error("AniList 请求频率受限，请稍后重试。");
+    const timeout = AbortSignal.timeout(this.options.timeoutMs ?? 8_000);
     const response = await (this.options.fetch ?? fetch)(this.endpoint, {
       method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ query, variables }), signal: AbortSignal.timeout(this.options.timeoutMs ?? 8_000),
+      body: JSON.stringify({ query, variables }), signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
       cache: "no-store",
     });
     if (response.status === 429) {
@@ -63,17 +64,17 @@ export class AniListClient {
     ));
   }
 
-  async details(id: number): Promise<AniListMetadata | null> {
+  async details(id: number, options?: { refresh?: boolean; signal?: AbortSignal }): Promise<AniListMetadata | null> {
     if (!Number.isSafeInteger(id) || id <= 0) throw new Error("AniList ID 无效。");
     return this.cache.load(`details:${id}`, 60 * MINUTE, async () => {
       const data = z.object({ Media: z.unknown().nullable() }).parse(await this.request(
-        `query ($id: Int!) { Media(id: $id, type: ANIME, isAdult: false) { ${FIELDS} relations { edges { relationType node { id format status episodes title { native romaji english } startDate { year } seasonYear } } } airingSchedule(perPage: 50) { nodes { episode airingAt } } upcomingSchedule: airingSchedule(notYetAired: true, perPage: 12) { nodes { episode airingAt } } } }`, { id },
+        `query ($id: Int!) { Media(id: $id, type: ANIME, isAdult: false) { ${FIELDS} relations { edges { relationType node { id format status episodes title { native romaji english } startDate { year } seasonYear } } } airingSchedule(perPage: 50) { nodes { episode airingAt } } upcomingSchedule: airingSchedule(notYetAired: true, perPage: 12) { nodes { episode airingAt } } } }`, { id }, options?.signal,
       ));
       if (data.Media === null) return null;
       const media = mapAniListMedia(data.Media);
       if (!media || media.anilistId !== id) throw new Error("AniList 作品元数据无效或不受支持。");
       return media;
-    });
+    }, 0, options?.refresh);
   }
 
   async resolveAniListSeriesChain(id: number): Promise<AniListSeriesChain | null> {
