@@ -77,7 +77,7 @@ export function mapAniListMedia(raw: unknown): AniListMetadata | null {
   };
 }
 
-function aniListReleaseDate(value: AniListMedia["startDate"]): string | null {
+export function aniListReleaseDate(value: AniListMedia["startDate"]): string | null {
   if (!value?.year || !value.month || !value.day) return null;
   const text = `${value.year}-${String(value.month).padStart(2, "0")}-${String(value.day).padStart(2, "0")}`;
   const date = new Date(`${text}T00:00:00Z`);
