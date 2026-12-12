@@ -26,8 +26,8 @@ export interface AcquireResult {
  * single best match → queue, or multiple high scores → 409 candidates.
  */
 export async function acquireMedia(input: AcquireInput, accountId: string): Promise<AcquireResult> {
-  if (input.anilistId) {
-    const candidateId = `anilist_anime_${input.anilistId}`;
+  if (input.anilistId || (input.reserve && input.tmdbId && input.type === "movie")) {
+    const candidateId = input.anilistId ? `anilist_anime_${input.anilistId}` : `tmdb_movie_${input.tmdbId}`;
     if (input.reserve) {
       const reservation = await reserveCandidate(candidateId, input.storageId, accountId);
       if (reservation.status === "unsupported") {

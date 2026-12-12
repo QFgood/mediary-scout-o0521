@@ -29,6 +29,14 @@ describe("Agent acquire", () => {
     expect(queueCandidateTracking).not.toHaveBeenCalled();
   });
 
+  it("reserves an upcoming TMDB movie in the selected drive", async () => {
+    vi.mocked(reserveCandidate).mockResolvedValue({ status: "reserved", trackedSeasonId: "season" });
+    expect(await acquireMedia({ tmdbId: 42, type: "movie", reserve: true, storageId: "drive" }, "owner"))
+      .toMatchObject({ status: "reserved" });
+    expect(reserveCandidate).toHaveBeenCalledWith("tmdb_movie_42", "drive", "owner");
+    expect(queueCandidateTracking).not.toHaveBeenCalled();
+  });
+
   it("keeps the selected TMDB season and matching response", async () => {
     vi.mocked(queueCandidateTracking).mockResolvedValue({ status: "already_tracked", workflowRunId: null, trackedSeasonId: "season" });
     expect(await acquireMedia({ tmdbId: 42, type: "tv", season: 2 }, "owner")).toMatchObject({
