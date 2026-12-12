@@ -22,3 +22,27 @@ describe("metadata health", () => {
     expect(mocks.tmdb).toHaveBeenCalledTimes(3); clock.mockRestore();
   });
 });
+
+it("bounds the whole TMDB chain while preserving the concurrent AniList result", async () => {
+  vi.useFakeTimers();
+  try {
+    mocks.tmdb.mockClear().mockImplementationOnce(() => new Promise(() => {}));
+    mocks.anime.mockClear().mockResolvedValue([]);
+    const result = getMetadataHealth("slow");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.tmdb).toHaveBeenCalledTimes(1);
+    expect(mocks.anime).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(await result).toEqual([
+      { service: "TMDB", ok: false, latencyMs: 5000, error: "连接超时" },
+      { service: "AniList", ok: true, latencyMs: 0, error: null },
+    ]);
+    mocks.tmdb.mockResolvedValue({});
+    mocks.anime.mockRejectedValueOnce(new Error("AniList HTTP 502 secret"));
+    const refreshed = await getMetadataHealth("slow", true);
+    expect(refreshed).toMatchObject([{ ok: true }, { ok: false, error: "HTTP 502" }]);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
