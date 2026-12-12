@@ -371,6 +371,9 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
   getLatestAcquisitionRun(state: TrackedSeasonState): Promise<WorkflowRun | undefined>;
   getTrackedSeasonState(trackedSeasonId: string, scope?: ScopeArg): Promise<TrackedSeasonState | null>;
   listTrackedSeasonStates(scope?: ScopeArg): Promise<TrackedSeasonState[]>;
+  listTrackedMedia(scope?: ScopeArg): Promise<Pick<TrackedSeasonState, "title" | "season">[]>;
+  getDiscoverCache(accountId: string, category: string): Promise<string | null>;
+  putDiscoverCache(accountId: string, category: string, payload: string, cycle: string, updated: string, expires: string): Promise<void>;
   listMediaSaveHistory(accountId: string): Promise<MediaSaveHistory[]>;
   listSavedMediaFiles(accountId: string, storageId: string, titleKey: string): Promise<SavedMediaRecord[]>;
   /** EVERY account's tracked seasons (cross-account), each carrying its own
@@ -1067,6 +1070,18 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
 
   async listSavedMediaFiles(accountId: string, storageId: string, titleKey: string): Promise<SavedMediaRecord[]> {
     return cloneWorkflowValue([...this.savedMedia.get(JSON.stringify([accountId, storageId, titleKey]))?.values() ?? []]);
+  }
+
+  private readonly discoveries = new Map<string, string>();
+  async listTrackedMedia(scope?: ScopeArg) {
+    return this.listTrackedSeasonStates(scope);
+  }
+
+  async getDiscoverCache(accountId: string, category: string) {
+    return this.discoveries.get(JSON.stringify([accountId, category])) ?? null;
+  }
+  async putDiscoverCache(accountId: string, category: string, payload: string) {
+    this.discoveries.set(JSON.stringify([accountId, category]), payload);
   }
 
   async listMediaSaveHistory(accountId: string): Promise<MediaSaveHistory[]> {

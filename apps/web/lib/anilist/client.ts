@@ -1,3 +1,4 @@
+import { discoverWindow, rank } from "../agent-api/discover-ranking";
 import { z } from "zod";
 import { AniListCache } from "./cache";
 import { isAniListSeriesFormat, mapAniListMedia, type AniListMetadata } from "./mapper";
@@ -55,36 +56,43 @@ export class AniListClient {
     return data.Page.media.map(mapAniListMedia).filter((media): media is AniListMetadata => media !== null);
   }
 
-  async discover(page: number) {
+  async discover(page: number, window = discoverWindow()) {
+    const fuzzy = (date: string) => Number(date.replaceAll("-", ""));
     const data = z.object({ Page: z.object({
       pageInfo: z.object({ hasNextPage: z.boolean() }),
       media: z.array(z.unknown()),
     }) }).parse(await this.request(
-      `query ($page: Int!) { Page(page: $page, perPage: 12) {
+      `query ($page: Int!, $from: FuzzyDateInt!, $to: FuzzyDateInt!) { Page(page: $page, perPage: 20) {
         pageInfo { hasNextPage }
-        media(type: ANIME, isAdult: false, countryOfOrigin: "JP", sort: [SCORE_DESC, POPULARITY_DESC]) {
+        media(type: ANIME, isAdult: false, countryOfOrigin: "JP", startDate_greater: $from, startDate_lesser: $to, averageScore_greater: 59, popularity_greater: 999, sort: [POPULARITY_DESC, SCORE_DESC]) {
           ${FIELDS} averageScore genres
         }
-      } }`, { page },
+      } }`, { page, from: fuzzy(window.start) - 1, to: fuzzy(window.today) + 1 },
     ));
     const items = data.Page.media.flatMap(raw => {
       const media = mapAniListMedia(raw);
       if (!media) return [];
       const info = z.object({
         title: z.object({ english: z.string().nullish(), native: z.string().nullish() }),
-        averageScore: z.number().nullish(), genres: z.array(z.string()).nullish(),
+        startDate: z.object({ year: z.number(), month: z.number(), day: z.number() }).nullish().catch(null),
+        popularity: z.number().nullish(), averageScore: z.number().nullish(), genres: z.array(z.string()).nullish(),
       }).parse(raw);
+      const date = info.startDate;
+      if (!date || !info.averageScore || info.averageScore < 60 || (info.popularity ?? 0) < 1000) return [];
+      const aired = new Date(Date.UTC(date.year, date.month - 1, date.day)).toISOString().slice(0, 10);
+      if (aired < window.start || aired > window.today || media.status === "NOT_YET_RELEASED") return [];
       const chinese = media.aliases.find(alias => /\p{Script=Han}/u.test(alias) && !/[ぁ-ヿ]/.test(alias));
       return [{
+        rank: rank(aired, window.today, info.averageScore, info.popularity ?? 0, true),
         title: chinese ?? media.title, originalTitle: info.title.native ?? media.originalTitle,
         englishTitle: info.title.english, year: media.year, broadcastSeason: media.broadcastSeason,
         anilistId: media.anilistId, mediaType: media.mediaType, format: media.format,
         episodeCount: media.episodeCount, posterUrl: media.posterUrl, overview: media.overview,
         genres: info.genres ?? [], anilistScore: info.averageScore ?? null, rottenTomatoes: null,
-        reserve: media.status === "NOT_YET_RELEASED",
+        reserve: false,
       }];
     });
-    return { items, hasMore: data.Page.pageInfo.hasNextPage };
+    return { items: items.sort((a, b) => b.rank - a.rank), hasMore: data.Page.pageInfo.hasNextPage };
   }
 
   async search(query: string): Promise<AniListMetadata[]> {

@@ -1,11 +1,9 @@
-import { resolveOmdbKey } from "../../../../lib/omdb";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { mediaIdentities, mediaIdentityKey } from "@media-track/workflow";
-import { getWorkflowRepository, getAccountScopedSettings, getTmdbAccesses } from "../../../../lib/workflow-runtime";
-import { getAniListClient } from "../../../../lib/anilist/server-client";
+import { getWorkflowRepository } from "../../../../lib/workflow-runtime";
 import { agentApiGuard } from "../../../../lib/agent-api/guard";
 import { getOwnerAccountId } from "../../../../lib/agent-api/owner";
-import { discoverTmdb } from "../../../../lib/agent-api/discover";
+import { discoverFeed } from "../../../../lib/agent-api/discover-cache";
 
 export async function GET(request: NextRequest) {
   await connection();
@@ -20,17 +18,12 @@ export async function GET(request: NextRequest) {
   }
   try {
     const accountId = access.accountId ?? await getOwnerAccountId();
-    const states = await getWorkflowRepository().listTrackedSeasonStates({
+    const states = await getWorkflowRepository().listTrackedMedia({
       accountId, connectedStorageId: params.get("storageId") || null,
     });
-    const excluded = new Set(states.flatMap(state => mediaIdentities([state]).map(mediaIdentityKey)));
-    const settings = getAccountScopedSettings(accountId);
-    const feed = category === "anime"
-      ? await (await getAniListClient(accountId)).discover(page)
-      : await discoverTmdb(category, page, await getTmdbAccesses(settings), excluded,
-        await resolveOmdbKey(settings));
-    const items = feed.items.filter(row => !("anilistId" in row) || !excluded.has("anilist:" + row.anilistId));
-    return NextResponse.json({ category, page, items, hasMore: feed.hasMore }, {
+    const excluded = new Set(mediaIdentities(states).map(mediaIdentityKey));
+    const { items, hasMore } = await discoverFeed(accountId, category, page, excluded, params.get("refresh") === "1");
+    return NextResponse.json({ category, page, items, hasMore }, {
       headers: { "Cache-Control": "private, no-store" },
     });
   } catch {

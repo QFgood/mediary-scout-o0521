@@ -246,8 +246,15 @@ export function startBackgroundWorker(options?: { pollMs?: number; runtime?: Wor
   const pollMs = options?.pollMs ?? 3000;
   console.log(`[background-worker] started (poll ${pollMs}ms)`);
   const loadRuntime = options?.runtime ? async () => options.runtime! : defaultRuntime;
+  let nextCheck = 0;
   let running = false;
   const tick = async () => {
+    // Independent of long-running patrols and the connected-drive gate.
+    if (!options?.runtime && !isUpdateHoldActive(Date.now()) && Date.now() >= nextCheck) {
+      nextCheck = Math.floor(Date.now() / 300000) * 300000 + 300000;
+      void import("./agent-api/discover-cache").then(m => m.warmAccounts())
+        .catch(() => console.warn("[background-worker] discovery refresh unavailable"));
+    }
     // An update is about to replace this process: start nothing new (see update-hold.ts).
     if (running || isUpdateHoldActive(Date.now())) {
       return;

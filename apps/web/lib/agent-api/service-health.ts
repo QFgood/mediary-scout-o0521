@@ -1,6 +1,7 @@
-type Key = "pansou" | "subtitle" | "agent";
+type Key = "pansou" | "subtitle" | "agent" | "omdb";
 type Transport = (key: Key, url: string, init: RequestInit) => Promise<Response>;
 interface Settings {
+  omdb?: string | undefined;
   pansou: string | null;
   subtitle: string | undefined;
   agent: { baseURL?: string; apiKey?: string };
@@ -56,6 +57,20 @@ export function probeServices(settings: Settings, request: Transport) {
       let code = await getStatus(base!.replace(/\/+$/, "") + "/models");
       if (code === 404 || code === 405) code = await getStatus(base!);
       return code >= 200 && code < 300 ? null : "HTTP " + code;
+    }),
+    check("omdb", "OMDb API", !!settings.omdb?.trim(), async signal => {
+      const query = new URLSearchParams({ i: "tt0111161", apikey: settings.omdb!.trim() });
+      const response = await request("omdb", "https://www.omdbapi.com/?" + query, { signal, redirect: "error" });
+      if (!response.ok) {
+        await response.body?.cancel();
+        return "HTTP " + response.status;
+      }
+      const data = await response.json().catch(() => null);
+      if (signal.aborted) return "连接超时";
+      if (data?.Response === "True") return null;
+      if (/limit|quota/i.test(data?.Error)) return "OMDb 配额已用尽";
+      if (/invalid api key/i.test(data?.Error)) return "OMDb 密钥无效";
+      return "OMDb 响应异常";
     }),
   ]);
 }

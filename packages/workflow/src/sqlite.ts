@@ -112,6 +112,11 @@ import type {
  */
 export const SQLITE_SCHEMA = `
 
+CREATE TABLE IF NOT EXISTS discover_cache (
+  account_id TEXT NOT NULL, category TEXT NOT NULL, payload TEXT NOT NULL,
+  cycle_date TEXT NOT NULL, updated_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+  PRIMARY KEY (account_id, category)
+);
 CREATE TABLE IF NOT EXISTS media_save_history (
   account_id TEXT NOT NULL, source TEXT NOT NULL, external_id TEXT NOT NULL,
   last_saved_at TEXT NOT NULL, cleaned_at TEXT, title TEXT NOT NULL, media_type TEXT NOT NULL,
@@ -353,6 +358,30 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
   async listSavedMediaFiles(accountId: string, storageId: string, titleKey: string): Promise<SavedMediaRecord[]> {
     return this.db.prepare(`SELECT file_id AS "fileId", directory_id AS "directoryId", season_number AS "seasonNumber", acquired_at AS "acquiredAt"
       FROM media_saved_files WHERE account_id = ? AND storage_id = ? AND title_key = ?`).all(accountId, storageId, titleKey) as SavedMediaRecord[];
+  }
+
+  async listTrackedMedia(scopeArg?: ScopeArg) {
+    const scope = normalizeScope(scopeArg);
+    const rows = this.db.prepare(`SELECT s.id, s.media_title_id, s.payload, t.payload AS title
+      FROM tracked_seasons s JOIN media_titles t ON t.id=s.media_title_id
+      WHERE s.account_id=? AND (? IS NULL OR s.connected_storage_id=?)`)
+      .all(scope.accountId, scope.connectedStorageId, scope.connectedStorageId) as Array<{ id: string; media_title_id: string; payload: unknown; title: unknown }>;
+    return rows.flatMap(row => {
+      const title = readMediaTitle(row.title, row.media_title_id);
+      if (!title || isStagingJanitorId(row.id)) return [];
+      return [{ title, season: readTrackedSeason(row.payload, row.id, row.media_title_id) }];
+    });
+  }
+
+  async getDiscoverCache(accountId: string, category: string) {
+    const row = this.db.prepare("SELECT payload FROM discover_cache WHERE account_id=? AND category=?").get(accountId, category) as { payload: string } | undefined;
+    return row?.payload ?? null;
+  }
+  async putDiscoverCache(accountId: string, category: string, payload: string, cycle: string, updated: string, expires: string) {
+    this.db.prepare(`INSERT INTO discover_cache (account_id, category, payload, cycle_date, updated_at, expires_at)
+      VALUES (?,?,?,?,?,?) ON CONFLICT(account_id, category) DO UPDATE SET
+      payload=excluded.payload, cycle_date=excluded.cycle_date, updated_at=excluded.updated_at, expires_at=excluded.expires_at
+      WHERE discover_cache.updated_at <= excluded.updated_at`).run(accountId, category, payload, cycle, updated, expires);
   }
 
   async listMediaSaveHistory(accountId: string): Promise<MediaSaveHistory[]> {
