@@ -41,16 +41,47 @@ it.each(["movie", "tv"])("filters scoped %s after enriching a reusable snapshot"
     ...(category === "movie" ? { runtime: 101 } : { seasonNumbers: [1, 2] }) }]);
 });
 
-it("maps anime scores and excludes tracked season ids", async () => {
-  mocks.library.mockResolvedValue([{ title: { tmdbId: null }, season: { metadataOrigin: { anilistId: 7 } } }]);
-  const [year, month, day] = discoverWindow().today.split("-").map(Number);
-  mocks.anime.mockResolvedValueOnce(Response.json({ data: { Page: { pageInfo: { hasNextPage: false },
-    media: [7, 8, 9, 10].map(id => ({ id, type: "ANIME", isAdult: false, countryOfOrigin: "JP",
-      title: { native: "アニメ", english: "Anime", romaji: null }, synonyms: ["动画"], description: "概要",
-      coverImage: null, startDate: { year: id === 9 ? 1999 : year, month, day }, seasonYear: year, season: "SPRING", episodes: 12,
-      format: "TV", status: "FINISHED", popularity: id === 10 ? 1 : 4200, averageScore: 91, genres: ["Action"] })),
-  } } }));
-  expect((await load("anime")).items).toMatchObject([{ anilistId: 8, title: "动画", anilistScore: 91, episodeCount: 12 }]);
+it("replaces the old anime chart, orders upcoming premieres and excludes reservations on cache hits", async () => {
+  const { cycleDate, today, expiresAt } = discoverWindow();
+  let cache = JSON.stringify({ cycleDate, expiresAt, items: [{ anilistId: 99, rank: 90 }], hasMore: false });
+  mocks.read.mockImplementation((_, category) => category === "anime" ? cache : null);
+  mocks.write.mockImplementation((_, category, value) => { if (category === "anime") cache = value; });
+  mocks.library.mockResolvedValue([]);
+  const [year, month, day] = today.split("-").map(Number);
+  const item = {
+    type: "ANIME", isAdult: false, countryOfOrigin: "JP",
+    title: { native: "アニメ", english: "Anime", romaji: null }, synonyms: ["动画"], description: "概要",
+    coverImage: { large: "https://example.org/poster" }, startDate: { year, month, day },
+    seasonYear: year, season: "SPRING", episodes: 12, format: "TV",
+    status: "NOT_YET_RELEASED", popularity: 1, averageScore: null, genres: ["Action"],
+  };
+  mocks.anime.mockResolvedValueOnce(Response.json({ data: {
+    Page: { pageInfo: { hasNextPage: false }, media: [
+      { ...item, id: 6, status: "FINISHED" },
+      { ...item, id: 7, startDate: { year: year! + 1, month: 1, day: 1 }, popularity: 999999 },
+      { ...item, id: 8 }, { ...item, id: 9, popularity: 200 },
+      { ...item, id: 10, startDate: { year: 1999, month, day } },
+    ] },
+    announcements: { media: [{ ...item, id: 11, startDate: null, seasonYear: year! + 1 }, { ...item, id: 8 }] },
+  } }));
+  const result = await load("anime");
+  const { query, variables } = JSON.parse(mocks.anime.mock.calls[0]![1].body);
+  expect(query).toContain("status: NOT_YET_RELEASED");
+  expect(query).toContain("sort: [START_DATE");
+  expect(query).not.toMatch(/SCORE_DESC|averageScore_greater|popularity_greater/);
+  const yesterday = new Date(Date.parse(today) - 86_400_000).toISOString().slice(0, 10);
+  expect(variables.from).toBe(Number(yesterday.replaceAll("-", "")));
+  expect(result.items).toMatchObject([
+    { anilistId: 9, title: "动画", releaseDate: today, reserve: true, anilistScore: null },
+    { anilistId: 8, reserve: true }, { anilistId: 7 },
+    { anilistId: 11, season: "SPRING", year: year! + 1, releaseDate: null },
+  ]);
+  await vi.waitFor(() => expect(JSON.parse(cache).animeVersion).toBe(2));
+  mocks.library.mockResolvedValue([{ title: { tmdbId: null }, season: { metadataOrigin: { anilistId: 9 } } }]);
+  expect((await load("anime")).items).toMatchObject([{ anilistId: 8 }, { anilistId: 7 }, { anilistId: 11 }]);
+  expect(mocks.anime).toHaveBeenCalledTimes(1);
+  mocks.read.mockReset();
+  mocks.write.mockReset();
 });
 
 it("never waits for OMDb, skips missing keys and reuses successful scores", async () => {

@@ -1,9 +1,12 @@
-import { discoverWindow, rank } from "../agent-api/discover-ranking";
+import { discoverWindow } from "../agent-api/discover-ranking";
 import { z } from "zod";
 import { AniListCache } from "./cache";
-import { isAniListSeriesFormat, mapAniListMedia, type AniListMetadata } from "./mapper";
+import { aniListReleaseDate, anilistMediaSchema, isAniListSeriesFormat, mapAniListMedia, type AniListMetadata } from "./mapper";
 import { DEFAULT_ANILIST_API_URL, normalizeAniListApiUrl } from "./config";
 
+const discoveryMedia = anilistMediaSchema.extend({
+  averageScore: z.number().nullish(), genres: z.array(z.string()).nullish(),
+});
 const MINUTE = 60_000;
 const FIELDS = `id type isAdult countryOfOrigin title { native romaji english } synonyms
   description coverImage { large } startDate { year month day } seasonYear season episodes format status popularity
@@ -57,39 +60,60 @@ export class AniListClient {
   }
 
   async discover(page: number, window = discoverWindow()) {
-    const fuzzy = (date: string) => Number(date.replaceAll("-", ""));
-    const data = z.object({ Page: z.object({
-      pageInfo: z.object({ hasNextPage: z.boolean() }),
-      media: z.array(z.unknown()),
-    }) }).parse(await this.request(
-      `query ($page: Int!, $from: FuzzyDateInt!, $to: FuzzyDateInt!) { Page(page: $page, perPage: 20) {
-        pageInfo { hasNextPage }
-        media(type: ANIME, isAdult: false, countryOfOrigin: "JP", startDate_greater: $from, startDate_lesser: $to, averageScore_greater: 59, popularity_greater: 999, sort: [POPULARITY_DESC, SCORE_DESC]) {
-          ${FIELDS} averageScore genres
+    const yesterday = new Date(Date.parse(window.today) - 86_400_000);
+    const from = Number(yesterday.toISOString().slice(0, 10).replaceAll("-", ""));
+    // AniList has no OR for fuzzy dates. Supplement dated premieres with
+    // season-only announcements in the same request, without inventing a date.
+    const seasonStart = new Date(window.today + "T00:00:00Z");
+    seasonStart.setUTCMonth(seasonStart.getUTCMonth() + (page - 1) * 3, 1);
+    const season = currentAnimeSeason(seasonStart);
+    const data = z.object({
+      Page: z.object({ pageInfo: z.object({ hasNextPage: z.boolean() }), media: z.array(z.unknown()) }),
+      announcements: z.object({ media: z.array(z.unknown()) }).optional(),
+    }).parse(await this.request(
+      `query ($page: Int!, $from: FuzzyDateInt!, $season: MediaSeason!, $seasonYear: Int!) {
+        Page(page: $page, perPage: 20) {
+          pageInfo { hasNextPage }
+          media(type: ANIME, isAdult: false, countryOfOrigin: "JP", status: NOT_YET_RELEASED,
+                startDate_greater: $from, sort: [START_DATE, POPULARITY_DESC]) {
+            ${FIELDS} averageScore genres
+          }
         }
-      } }`, { page, from: fuzzy(window.start) - 1, to: fuzzy(window.today) + 1 },
+        announcements: Page(page: 1, perPage: 20) {
+          media(type: ANIME, isAdult: false, countryOfOrigin: "JP", status: NOT_YET_RELEASED,
+                seasonYear: $seasonYear, season: $season, sort: [START_DATE]) {
+            ${FIELDS} averageScore genres
+          }
+        }
+      }`, { page, from, ...season },
     ));
-    const items = data.Page.media.flatMap(raw => {
+    const seen = new Set<number>();
+    const items = [...data.Page.media, ...(data.announcements?.media ?? [])].flatMap((raw, index) => {
       const media = mapAniListMedia(raw);
-      if (!media) return [];
-      const info = z.object({
-        title: z.object({ english: z.string().nullish(), native: z.string().nullish() }),
-        startDate: z.object({ year: z.number(), month: z.number(), day: z.number() }).nullish().catch(null),
-        popularity: z.number().nullish(), averageScore: z.number().nullish(), genres: z.array(z.string()).nullish(),
-      }).parse(raw);
-      const date = info.startDate;
-      if (!date || !info.averageScore || info.averageScore < 60 || (info.popularity ?? 0) < 1000) return [];
-      const aired = new Date(Date.UTC(date.year, date.month - 1, date.day)).toISOString().slice(0, 10);
-      if (aired < window.start || aired > window.today || media.status === "NOT_YET_RELEASED") return [];
+      if (!media || media.status !== "NOT_YET_RELEASED" || seen.has(media.anilistId)) return [];
+      const info = discoveryMedia.parse(raw);
+      const releaseDate = aniListReleaseDate(info.startDate);
+      if (index >= data.Page.media.length && releaseDate) return [];
+      const year = media.year;
+      if (!year || year < 1000 || year > 9999) return [];
+      const quarter = ["WINTER", "SPRING", "SUMMER", "FALL"].indexOf(info.season ?? "");
+      const month = info.startDate?.month;
+      // Use the last possible day only for ordering and expiry of partial dates.
+      const latestMonth = month && month >= 1 && month <= 12 ? month : (quarter < 0 ? 12 : (quarter + 1) * 3);
+      const sortDate = releaseDate ?? new Date(Date.UTC(year, latestMonth, 0)).toISOString().slice(0, 10);
+      if (sortDate < window.today) return [];
+      seen.add(media.anilistId);
       const chinese = media.aliases.find(alias => /\p{Script=Han}/u.test(alias) && !/[ぁ-ヿ]/.test(alias));
       return [{
-        rank: rank(aired, window.today, info.averageScore, info.popularity ?? 0, true),
+        // The shared snapshot sorts descending. Popularity only breaks same-day ties.
+        rank: -Date.parse(sortDate) + Math.log1p(info.popularity ?? 0),
+        releaseDate, season: info.season,
         title: chinese ?? media.title, originalTitle: info.title.native ?? media.originalTitle,
         englishTitle: info.title.english, year: media.year, broadcastSeason: media.broadcastSeason,
         anilistId: media.anilistId, mediaType: media.mediaType, format: media.format,
         episodeCount: media.episodeCount, posterUrl: media.posterUrl, overview: media.overview,
         genres: info.genres ?? [], anilistScore: info.averageScore ?? null, rottenTomatoes: null,
-        reserve: false,
+        reserve: true,
       }];
     });
     return { items: items.sort((a, b) => b.rank - a.rank), hasMore: data.Page.pageInfo.hasNextPage };

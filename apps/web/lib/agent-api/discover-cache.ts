@@ -12,8 +12,10 @@ const categories = ["movie", "tv", "anime"] as const;
 type Category = typeof categories[number];
 const pages = 2;
 const pageSize = 20;
+const animeVersion = 2;
 const card = z.object({ rank: z.number(), tmdbId: z.number().optional(), anilistId: z.number().optional() }).passthrough();
 const snapshot = z.object({
+  animeVersion: z.number().optional(),
   cycleDate: z.string(), expiresAt: z.string(), items: z.array(card).min(1), hasMore: z.boolean(),
 });
 type Snapshot = z.infer<typeof snapshot>;
@@ -33,7 +35,11 @@ async function source(account: string, category: Category, page: number, warm: b
 async function read(account: string, category: Category) {
   const raw = await getWorkflowRepository().getDiscoverCache(account, category);
   if (!raw) return;
-  try { return snapshot.parse(JSON.parse(raw)); } catch { return; }
+  try {
+    const data = snapshot.parse(JSON.parse(raw));
+    if (category === "anime" && data.animeVersion !== animeVersion) return;
+    return data;
+  } catch { return; }
 }
 
 function valid(data?: Snapshot) {
@@ -72,7 +78,7 @@ async function rebuild(account: string, category: Category, seed?: Seed) {
     }
   }
   items.sort((a, b) => b.rank - a.rank);
-  const data = snapshot.parse({ cycleDate, expiresAt, items, hasMore });
+  const data = snapshot.parse({ cycleDate, expiresAt, items, hasMore, ...(category === "anime" ? { animeVersion } : {}) });
   await getWorkflowRepository().putDiscoverCache(account, category, JSON.stringify(data), cycleDate, updated.toISOString(), expiresAt);
   return data;
 }
@@ -115,7 +121,8 @@ export async function discoverFeed(account: string, category: Category, page: nu
   if (cached && !feed) {
     if (!valid(cached)) void warm(account, category).catch(() => {});
     const offset = (page - 1) * pageSize;
-    feed = { items: cached.items.slice(offset, offset + pageSize), hasMore: cached.hasMore || cached.items.length > offset + pageSize };
+    const end = page === pages ? cached.items.length : offset + pageSize;
+    feed = { items: cached.items.slice(offset, end), hasMore: cached.hasMore || cached.items.length > end };
   }
   if (!feed) throw new Error("No discovery data");
   const items = feed.items.flatMap(item => {
