@@ -30,3 +30,15 @@ describe("isMaskedPlaceholder", () => {
     expect(isMaskedPlaceholder("https://api.example.com")).toBe(false);
   });
 });
+
+import { vi } from "vitest";
+import { resolveOmdbKey } from "../omdb";
+it("uses the scoped OMDb key before the environment and falls back after clearing", async () => {
+  vi.stubEnv("OMDB_API_KEY", "env-key");
+  try {
+    expect(await resolveOmdbKey({ getSetting: async () => " user-key " })).toBe("user-key");
+    expect(await resolveOmdbKey({ getSetting: async () => "" })).toBe("env-key");
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});

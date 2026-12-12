@@ -1,3 +1,4 @@
+import { resolveOmdbKey } from "../../../../lib/omdb";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { mediaIdentities, mediaIdentityKey } from "@media-track/workflow";
 import { getWorkflowRepository, getAccountScopedSettings, getTmdbAccesses } from "../../../../lib/workflow-runtime";
@@ -27,7 +28,7 @@ export async function GET(request: NextRequest) {
     const feed = category === "anime"
       ? await (await getAniListClient(accountId)).discover(page)
       : await discoverTmdb(category, page, await getTmdbAccesses(settings), excluded,
-        (await settings.getSetting("omdbApiKey"))?.trim() || process.env.OMDB_API_KEY?.trim());
+        await resolveOmdbKey(settings));
     const items = feed.items.filter(row => !("anilistId" in row) || !excluded.has("anilist:" + row.anilistId));
     return NextResponse.json({ category, page, items, hasMore: feed.hasMore }, {
       headers: { "Cache-Control": "private, no-store" },

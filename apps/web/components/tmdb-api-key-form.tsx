@@ -3,10 +3,10 @@
 import { useState, useTransition } from "react";
 import { useRouter } from "../lib/use-router";
 import { Check, LoaderCircle, Trash2 } from "lucide-react";
-import { saveTmdbApiKeyAction, clearTmdbApiKeyAction } from "../app/actions";
+import { saveOmdbKeyAction, saveTmdbApiKeyAction, clearTmdbApiKeyAction } from "../app/actions";
 import { runAction } from "../lib/run-action";
 
-export function TmdbApiKeyForm({ apiKeySet }: { apiKeySet: boolean }) {
+export function TmdbApiKeyForm({ apiKeySet, omdb = false }: { apiKeySet: boolean; omdb?: boolean }) {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
   const [apiKey, setApiKey] = useState("");
@@ -19,7 +19,7 @@ export function TmdbApiKeyForm({ apiKeySet }: { apiKeySet: boolean }) {
       // 不 catch 就是未处理 rejection,界面上什么都不变(见 runAction 注释)。
       // 业务错误(success:false)仍走下方原逻辑;这里只拦异常。
       const r = await runAction(
-        () => saveTmdbApiKeyAction(apiKey),
+        () => omdb ? saveOmdbKeyAction(apiKey) : saveTmdbApiKeyAction(apiKey),
         (msg) => {
           setResult(`❌ ${msg}`);
           setTimeout(() => setResult(null), 3000);
@@ -43,7 +43,7 @@ export function TmdbApiKeyForm({ apiKeySet }: { apiKeySet: boolean }) {
       // 不 catch 就是未处理 rejection,界面上什么都不变(见 runAction 注释)。
       // 业务错误(success:false)仍走下方原逻辑;这里只拦异常。
       const r = await runAction(
-        () => clearTmdbApiKeyAction(),
+        () => omdb ? saveOmdbKeyAction(null) : clearTmdbApiKeyAction(),
         (msg) => {
           setResult(`❌ ${msg}`);
           setTimeout(() => setResult(null), 3000);
@@ -51,7 +51,7 @@ export function TmdbApiKeyForm({ apiKeySet }: { apiKeySet: boolean }) {
       );
       if (!r.ok) return;
       const res = r.value;
-      setResult(res.success ? "✅ 已清除，改用代理兜底" : `❌ ${res.message ?? "清除失败"}`);
+      setResult(res.success ? omdb ? "已清除账号密钥" : "✅ 已清除，改用代理兜底" : `❌ ${res.message ?? "清除失败"}`);
       if (res.success) {
         setHasKey(false);
         router.refresh();
@@ -68,8 +68,8 @@ export function TmdbApiKeyForm({ apiKeySet }: { apiKeySet: boolean }) {
           className="setting-control"
           value={apiKey}
           onChange={(event) => setApiKey(event.target.value)}
-          placeholder={hasKey ? "已设置(留空不改)" : "TMDB API Read Token（eyJhbGciOi…）"}
-          aria-label="TMDB API Key"
+          placeholder={hasKey ? "已设置(留空不改)" : omdb ? "OMDb API Key（可选）" : "TMDB API Read Token（eyJhbGciOi…）"}
+          aria-label={omdb ? "OMDb API Key" : "TMDB API Key"}
           autoComplete="off"
         />
         <button type="button" className="primary-button" onClick={handleSave} disabled={isPending}>
