@@ -699,6 +699,20 @@ export async function testLlmConnectionAction(): Promise<{ ok: boolean; message:
   }
 }
 
+export async function saveOmdbKeyAction(value: string | null): Promise<PushSettingsActionResult> {
+  assertNotDemo();
+  try {
+    const { getWorkflowRepository, getCurrentAccountId } = await import("../lib/workflow-runtime");
+    const { OMDB_SETTING } = await import("../lib/omdb");
+    if (value === null || value.trim()) {
+      await getWorkflowRepository().setAccountSetting(await getCurrentAccountId(), OMDB_SETTING, value?.trim() ?? "");
+    }
+    return { success: true };
+  } catch {
+    return { success: false, message: "OMDb 配置保存失败" };
+  }
+}
+
 export async function saveTmdbApiKeyAction(apiKey: string): Promise<PushSettingsActionResult> {
   assertNotDemo();
   try {

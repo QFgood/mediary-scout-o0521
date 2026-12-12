@@ -1,3 +1,4 @@
+import { OMDB_SETTING } from "../../lib/omdb";
 import { revalidatePath } from "next/cache";
 import { AUTO_CLEANUP_SETTING, readAutoCleanupSettings, validCleanupDays } from "@media-track/workflow";
 import { driveConnectionBadge } from "../../lib/settings-badge";
@@ -138,6 +139,7 @@ export default function SettingsPage({
                   </Suspense>
                   <Suspense fallback={<div className="skeleton skeleton-heading" />}>
                     <TmdbApiKeySection />
+                    <OmdbSection />
                   </Suspense>
                   <Suspense fallback={<div className="skeleton skeleton-heading" />}>
                     <AniListApiSection />
@@ -481,6 +483,18 @@ async function LlmConfigSection() {
       </ServiceBlock>
     </section>
   );
+}
+
+async function OmdbSection() {
+  await connection();
+  const settings = getAccountScopedSettings(await getCurrentAccountId());
+  const saved = Boolean((await settings.getSetting(OMDB_SETTING))?.trim());
+  const source = saved ? "已设置账号密钥" : process.env.OMDB_API_KEY?.trim() ? "使用环境变量" : "未配置";
+  return <section className="panel" style={{ maxWidth: 720, marginTop: 24 }}>
+    <h2 className="panel-title">OMDb API Key</h2>
+    <p className="panel-note">{source} · 可选，直连 OMDb 补充电影与剧集的烂番茄评分。清除后回退到 OMDB_API_KEY。</p>
+    <TmdbApiKeyForm omdb apiKeySet={saved} />
+  </section>;
 }
 
 async function TmdbApiKeySection() {

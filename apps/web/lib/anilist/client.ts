@@ -55,6 +55,38 @@ export class AniListClient {
     return data.Page.media.map(mapAniListMedia).filter((media): media is AniListMetadata => media !== null);
   }
 
+  async discover(page: number) {
+    const data = z.object({ Page: z.object({
+      pageInfo: z.object({ hasNextPage: z.boolean() }),
+      media: z.array(z.unknown()),
+    }) }).parse(await this.request(
+      `query ($page: Int!) { Page(page: $page, perPage: 12) {
+        pageInfo { hasNextPage }
+        media(type: ANIME, isAdult: false, countryOfOrigin: "JP", sort: [SCORE_DESC, POPULARITY_DESC]) {
+          ${FIELDS} averageScore genres
+        }
+      } }`, { page },
+    ));
+    const items = data.Page.media.flatMap(raw => {
+      const media = mapAniListMedia(raw);
+      if (!media) return [];
+      const info = z.object({
+        title: z.object({ english: z.string().nullish(), native: z.string().nullish() }),
+        averageScore: z.number().nullish(), genres: z.array(z.string()).nullish(),
+      }).parse(raw);
+      const chinese = media.aliases.find(alias => /\p{Script=Han}/u.test(alias) && !/[ぁ-ヿ]/.test(alias));
+      return [{
+        title: chinese ?? media.title, originalTitle: info.title.native ?? media.originalTitle,
+        englishTitle: info.title.english, year: media.year, broadcastSeason: media.broadcastSeason,
+        anilistId: media.anilistId, mediaType: media.mediaType, format: media.format,
+        episodeCount: media.episodeCount, posterUrl: media.posterUrl, overview: media.overview,
+        genres: info.genres ?? [], anilistScore: info.averageScore ?? null, rottenTomatoes: null,
+        reserve: media.status === "NOT_YET_RELEASED",
+      }];
+    });
+    return { items, hasMore: data.Page.pageInfo.hasNextPage };
+  }
+
   async search(query: string): Promise<AniListMetadata[]> {
     const search = query.trim().replace(/\s+/g, " ").slice(0, 200);
     if (!search) return [];

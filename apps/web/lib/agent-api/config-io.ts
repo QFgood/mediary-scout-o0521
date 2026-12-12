@@ -1,3 +1,4 @@
+import { OMDB_SETTING, resolveOmdbKey } from "../omdb";
 import { parseNtfyConfig, resolveNtfyConfig, type NtfyConfig } from "@media-track/workflow";
 import {
   getWorkflowRepository,
@@ -30,6 +31,7 @@ export interface AgentConfigView {
   dailySweepTime: string;
   pansouBaseUrl: string | null;
   prowlarr: { baseURL: string; apiKey: string | null } | null;
+  omdbApiKey: string | null;
   tmdbApiKey: string | null;
   push: Partial<Record<PushChannelKey, string>> & { ntfy?: Omit<NtfyConfig, "token"> & { token: string | null } };
   storages: Array<{ id: string; brand: string; name: string | null }>;
@@ -90,6 +92,7 @@ export async function readAgentConfig(accountId: string): Promise<AgentConfigVie
     prowlarr: prowlarr.baseURL
       ? { baseURL: prowlarr.baseURL, apiKey: maskSecret(prowlarr.apiKey) }
       : null,
+    omdbApiKey: await resolveOmdbKey(settings) ? "***" : null,
     tmdbApiKey: maskSecret(tmdbKey),
     push,
     storages: storageRows.map((row) => ({
@@ -107,6 +110,7 @@ export interface AgentConfigWriteInput {
   dailySweepTime?: string;
   pansouBaseUrl?: string;
   prowlarr?: { baseURL?: string; apiKey?: string };
+  omdbApiKey?: string;
   tmdbApiKey?: string;
   push?: Partial<Record<PushChannelKey, string>> & { ntfy?: Partial<NtfyConfig> & { onlyIfUnset?: boolean } };
 }
@@ -135,6 +139,7 @@ export async function writeAgentConfig(
   const secretFields: Array<[string | undefined, string]> = [
     [input.llm?.apiKey, "llm.apiKey"],
     [input.prowlarr?.apiKey, "prowlarr.apiKey"],
+    [input.omdbApiKey, "omdbApiKey"],
     [input.tmdbApiKey, "tmdbApiKey"],
     ...PUSH_CHANNEL_KEYS.map((key): [string | undefined, string] => [input.push?.[key], `push.${key}`]),
     [input.push?.ntfy?.token, "push.ntfy.token"],
@@ -252,6 +257,15 @@ export async function writeAgentConfig(
     if (input.prowlarr.apiKey !== undefined) {
       await setAccount(PROWLARR_API_KEY_SETTING_KEY, input.prowlarr.apiKey.trim());
       updated.push("prowlarr.apiKey");
+    }
+  }
+
+  if (input.omdbApiKey !== undefined) {
+    try {
+      await setAccount(OMDB_SETTING, input.omdbApiKey.trim());
+      updated.push("omdbApiKey");
+    } catch {
+      return { ok: false, field: "omdbApiKey", message: "OMDb 配置保存失败" };
     }
   }
 
