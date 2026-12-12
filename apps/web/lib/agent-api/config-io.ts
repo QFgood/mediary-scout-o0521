@@ -1,4 +1,4 @@
-import { OMDB_SETTING, resolveOmdbKey } from "../omdb";
+import { OMDB_SETTING, resolveOmdbKey, refreshDiscovery } from "../omdb";
 import { parseNtfyConfig, resolveNtfyConfig, type NtfyConfig } from "@media-track/workflow";
 import {
   getWorkflowRepository,
@@ -288,5 +288,6 @@ export async function writeAgentConfig(
     await setAccount("push_ntfy", ntfyValue);
     updated.push("push.ntfy");
   }
+  if (updated.includes("omdbApiKey") || updated.includes("tmdbApiKey")) refreshDiscovery(accountId);
   return { ok: true, updated };
 }

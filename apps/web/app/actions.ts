@@ -703,9 +703,11 @@ export async function saveOmdbKeyAction(value: string | null): Promise<PushSetti
   assertNotDemo();
   try {
     const { getWorkflowRepository, getCurrentAccountId } = await import("../lib/workflow-runtime");
-    const { OMDB_SETTING } = await import("../lib/omdb");
+    const { OMDB_SETTING, refreshDiscovery } = await import("../lib/omdb");
     if (value === null || value.trim()) {
-      await getWorkflowRepository().setAccountSetting(await getCurrentAccountId(), OMDB_SETTING, value?.trim() ?? "");
+      const accountId = await getCurrentAccountId();
+      await getWorkflowRepository().setAccountSetting(accountId, OMDB_SETTING, value?.trim() ?? "");
+      refreshDiscovery(accountId);
     }
     return { success: true };
   } catch {
@@ -721,7 +723,10 @@ export async function saveTmdbApiKeyAction(apiKey: string): Promise<PushSettings
     // Blank submit keeps the stored key (the form never echoes it back).
     const trimmed = apiKey.trim();
     if (trimmed) {
-      await repository.setAccountSetting(await getCurrentAccountId(), TMDB_API_KEY_SETTING_KEY, trimmed);
+      const accountId = await getCurrentAccountId();
+      await repository.setAccountSetting(accountId, TMDB_API_KEY_SETTING_KEY, trimmed);
+      const { refreshDiscovery } = await import("../lib/omdb");
+      refreshDiscovery(accountId);
     }
     return { success: true };
   } catch (error) {

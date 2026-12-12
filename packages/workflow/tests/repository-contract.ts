@@ -49,10 +49,20 @@ export function runRepositoryContract(name: string, harness: RepoHarness): void 
       }
       expect((await repo.listTrackedSeasonStates()).map((state) => state.title.id).sort()).toEqual(["anilist_anime_100", "anilist_anime_101", base.title.id].sort());
       const scope = { accountId: "acct_default", connectedStorageId: null };
+      expect((await repo.listTrackedMedia(scope)).map(row => row.title.id).sort()).toEqual(["anilist_anime_100", "anilist_anime_101", base.title.id].sort());
+      expect(await repo.listTrackedMedia({ ...scope, connectedStorageId: "other" })).toHaveLength(0);
       expect((await repo.untrackTitle(null, scope, "tv")).status).toBe("not_found");
       expect((await repo.untrackTitle(null, scope, "tv", undefined, 100)).status).toBe("untracked");
       expect((await repo.listTrackedSeasonStates()).map((state) => state.title.id).sort()).toEqual(["anilist_anime_101", base.title.id].sort());
       expect((await repo.getWorkflowRunSnapshot("native_101"))?.title).toMatchObject({ tmdbId: null, anilistId: 101, source: "anilist" });
+    });
+
+    it("persists daily discovery pages separately by account and category", async () => {
+      const repo = await fresh();
+      await repo.putDiscoverCache("acct_default", "movie", "[]", "2026-12-13", "2026-12-13T04:00:00Z", "2026-12-14T04:00:00Z");
+      expect(await repo.getDiscoverCache("acct_default", "movie")).toBe("[]");
+      expect(await repo.getDiscoverCache("other", "movie")).toBeNull();
+      expect(await repo.getDiscoverCache("acct_default", "tv")).toBeNull();
     });
 
     describe("settings", () => {
