@@ -35,6 +35,8 @@
 | 网盘媒体库恢复 | 从当前绑定网盘的原 Movies / TV / Anime 目录恢复记录并复核入库集号，支持季度目录中的 `001.mkv` 等命名；确认缺少的已播集自动提交补集，无法确认的内容列入报告并暂缓补集。详见[恢复说明](docs/library-drive-sync.md)。 |
 | 按服务选择 SOCKS5 | 可选择仅为 AniList、TMDB、PanSou、assrt.net、Jev 启用代理，并测试代理入口及目标连接；其他服务沿用原连接方式。 |
 | 可配置资源与模型 | 配置 OpenAI 兼容模型、PanSou、可选 Prowlarr、字幕来源及 Jev 候选预筛，保留获取活动与通知。 |
+| 连通性与健康检测 | 提供 `/api/metadata-health`（TMDB / AniList 单源独立 5 秒超时防拖累）与 `/api/agent/service-health`（PanSou / 字幕 API / Agent API 并发连通性检测），方便快速定位外部服务故障。 |
+| DockDesk 移动联动 | 通过 Agent API 与 [DockDesk](https://github.com/QFgood/dead) 原生客户端联动，手机端支持搜索、追剧表、媒体库浏览、推送通道同步与一键检测服务状态。 |
 
 ## Docker 部署
 
