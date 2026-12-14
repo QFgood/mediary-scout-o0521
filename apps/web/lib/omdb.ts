@@ -1,7 +1,15 @@
 export const OMDB_SETTING = "omdbApiKey";
 
+export function normalizeOmdbKey(input: string | null | undefined): string {
+  const value = input?.trim() ?? "";
+  if (!/^https?:/i.test(value)) return value;
+  try {
+    return new URL(value).searchParams.get("apikey")?.trim() ?? "";
+  } catch { return ""; }
+}
+
 export async function resolveOmdbKey(settings: { getSetting(key: string): Promise<string | null> }) {
-  return (await settings.getSetting(OMDB_SETTING))?.trim() || process.env.OMDB_API_KEY?.trim() || undefined;
+  return normalizeOmdbKey(await settings.getSetting(OMDB_SETTING)) || normalizeOmdbKey(process.env.OMDB_API_KEY) || undefined;
 }
 
 export function refreshDiscovery(accountId: string) {

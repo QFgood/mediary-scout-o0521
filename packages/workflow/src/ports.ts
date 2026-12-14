@@ -35,6 +35,8 @@ export interface StorageExecutor {
     workflowRunId: string;
     directoryId: string;
     candidate: ResourceCandidate;
+    movieTarget?: import("./quark-movie-preflight.js").MovieIdentity;
+    onMovieSave?: (rollback: () => Promise<void>) => void;
   }): Promise<TransferAttempt>;
   flattenDirectory(directoryId: string): Promise<{ moved: string[]; removed: string[] }>;
   deleteFiles(input: { directoryId: string; fileIds: string[] }): Promise<{ deleted: string[] }>;

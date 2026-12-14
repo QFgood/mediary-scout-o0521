@@ -35,6 +35,7 @@ const MAX_CONSECUTIVE_SUBTITLE_FAILURES = 3;
 
 export interface RealStorageV2Options {
   executor: StorageExecutor;
+  movieTarget?: import("../quark-movie-preflight.js").MovieIdentity;
   registry: CandidateRegistry;
   workflowRunId: string;
   /** When set, a transfer PROVEN dead (115 fail-loud / magnet-no-秒传) records the
@@ -47,10 +48,13 @@ export class RealStorageV2 implements StorageV2 {
   private readonly registry: CandidateRegistry;
   private readonly workflowRunId: string;
   private readonly deadLinkStore: DeadLinkStore | undefined;
+  private readonly movieTarget: RealStorageV2Options["movieTarget"];
+  private readonly movieSaves: Array<{ alias: string; rollback: () => Promise<void>; attempt?: TransferAttempt }> = [];
   private readonly recordedAttempts: TransferAttempt[] = [];
 
   constructor(options: RealStorageV2Options) {
     this.executor = options.executor;
+    this.movieTarget = options.movieTarget;
     this.registry = options.registry;
     this.workflowRunId = options.workflowRunId;
     this.deadLinkStore = options.deadLinkStore;
@@ -132,11 +136,20 @@ export class RealStorageV2 implements StorageV2 {
         `REAL_STORAGE_CANDIDATE_NOT_REGISTERED: ${input.candidateId} was never observed in a search this run`,
       );
     }
+    let save: (typeof this.movieSaves)[number] | undefined;
     const attempt = await this.executor.transfer({
+      ...(this.movieTarget ? {
+        movieTarget: this.movieTarget,
+        onMovieSave: (rollback: () => Promise<void>) => {
+          save = { alias: input.candidateId, rollback };
+          this.movieSaves.push(save);
+        },
+      } : {}),
       workflowRunId: this.workflowRunId,
       directoryId: input.intoDirectoryId,
       candidate,
     });
+    if (save) save.attempt = attempt;
     this.recordedAttempts.push(attempt);
     await this.maybeRecordDeadLink(candidate.providerPayload?.["url"], attempt);
     // Only a real materialization counts as success; no_target_change (115 has no
@@ -150,6 +163,21 @@ export class RealStorageV2 implements StorageV2 {
       ...(attempt.status === "no_target_change" ? { noTargetChange: true as const } : {}),
       ...(attempt.providerMessage ? { providerMessage: attempt.providerMessage } : {}),
     };
+  }
+
+  /** Rollbacks are registered before the executor's post-save reread, even if it throws. */
+  async rollbackMovies(acceptedAlias: string | undefined, discarded: (ids: string[]) => void) {
+    const failures: unknown[] = [];
+    for (const save of this.movieSaves) {
+      if (save.alias === acceptedAlias && save.attempt?.materializedFileIds.length) continue;
+      try {
+        await save.rollback();
+        if (save.attempt) discarded(save.attempt.materializedFileIds);
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    if (failures.length) throw failures[0];
   }
 
   /** Whole-package subtitle landing. Batch-capable executor (115) → one call;

@@ -1,3 +1,4 @@
+import { movieShareEvidence } from "./quark-movie-preflight.js";
 /**
  * Quark StorageExecutor — the brand-2 analogue of Storage115Executor, over
  * QuarkCookieClient. Implements the 12 StorageExecutor port methods.
@@ -10,7 +11,7 @@
  *    (getFileInfo per hop, ≤ maxWriteScopeDepth) until it reaches a scope root.
  *  - A quark item is a directory when `dir === true`; files and dirs both key on `fid`.
  */
-import type { PackageTreeFile, ResourceCandidate, TransferAttempt, TransferStatus, VerifiedFile } from "./domain.js";
+import type { PackageTreeFile, TransferAttempt, TransferStatus, VerifiedFile } from "./domain.js";
 import { episodeCodeFromFileName } from "./episode-code.js";
 import type { StorageExecutor, UnparsedVideoFile } from "./ports.js";
 import { isQuarkAuthError, type QuarkCookieClient, type QuarkItem } from "./quark-cookie-client.js";
@@ -108,11 +109,24 @@ export class QuarkStorageExecutor implements StorageExecutor {
     await this.client.renameFile({ fid: input.fileId, name: input.newName });
   }
 
-  async transfer(input: {
-    workflowRunId: string;
-    directoryId: string;
-    candidate: ResourceCandidate;
-  }): Promise<TransferAttempt> {
+  // A receipt can include a pre-existing object. Never authorize deletion from
+  // a truncated or malformed before-image of the target directory.
+  private async transferChildren(directoryId: string): Promise<QuarkItem[]> {
+    const children = new Map<string, QuarkItem>();
+    for (let page = 1; ; page++) {
+      const batch = await this.client.listItems({ directoryId, page, size: 50, requireValidList: true });
+      const count = children.size;
+      for (const child of batch) {
+        const id = idOf(child);
+        if (!id) throw new Error("QUARK_LIST_ITEMS_FAILED: missing child id");
+        children.set(id, child);
+      }
+      if (batch.length < 50) return [...children.values()];
+      if (children.size === count) throw new Error("QUARK_LIST_ITEMS_FAILED: repeated page");
+    }
+  }
+
+  async transfer(input: Parameters<StorageExecutor["transfer"]>[0]): Promise<TransferAttempt> {
     const url = stringValue(input.candidate.providerPayload["url"]);
     // Magnet has no web API on quark — fail LOUD so the caller never thinks a
     // magnet "could have" worked; it must pick a quark share-link candidate.
@@ -122,8 +136,12 @@ export class QuarkStorageExecutor implements StorageExecutor {
 
     const safeDirectoryId = await this.assertWithinWriteScope(input.directoryId, "transfer");
     const before = new Set((await this.listVideoFiles(safeDirectoryId)).map((f) => f.id));
-    const existingChildren = new Set((await this.client.listItems({ directoryId: safeDirectoryId })).map(idOf));
-    let savedTopIds: readonly string[] = [];
+    const children = () => input.movieTarget ? this.transferChildren(safeDirectoryId) : this.client.listItems({ directoryId: safeDirectoryId });
+    const existingChildren = new Set((await children()).map(idOf));
+    const canOwn = (id: string) => !!id && id !== safeDirectoryId && !this.protectedDirectoryIds.has(id) &&
+      !existingChildren.has(id) && !before.has(id);
+    const savedTopIds = new Set<string>();
+    const ownedFiles = new Set<string>();
     let acquiredAt = "";
 
     let providerMessage = "";
@@ -135,6 +153,19 @@ export class QuarkStorageExecutor implements StorageExecutor {
       const passcode = stringValue(input.candidate.providerPayload["password"]) || parsed.passcode;
       const stoken = await this.client.getShareToken({ pwd_id: parsed.pwdId, passcode });
       const shareItems = await this.client.listShareDetail({ pwd_id: parsed.pwdId, stoken, pdirFid: "0" });
+      if (input.movieTarget) {
+        const evidence = movieShareEvidence(shareItems, input.movieTarget);
+        const folders = evidence.unknown.filter(item => item.dir && item.fid);
+        let mismatch = evidence.mismatch;
+        if (!evidence.matched && folders.length && folders.length <= 4 && folders.length === evidence.unknown.length) {
+          mismatch = true;
+          for (const folder of folders) {
+            const children = await this.client.listShareDetail({ pwd_id: parsed.pwdId, stoken, pdirFid: folder.fid! });
+            if (!movieShareEvidence(children, input.movieTarget).mismatch) { mismatch = false; break; }
+          }
+        }
+        if (mismatch) throw new Error("QUARK_SHARE_MISMATCH: 分享内容与目标影片不匹配，已拦截转存");
+      }
       const fidList = shareItems.map((i) => stringValue(i.fid)).filter(Boolean);
       const fidTokenList = shareItems.map((i) => stringValue(i.share_fid_token)).filter(Boolean);
       if (fidList.length === 0) {
@@ -147,7 +178,23 @@ export class QuarkStorageExecutor implements StorageExecutor {
         pwd_id: parsed.pwdId,
         stoken,
       });
-      const completed = await this.client.pollTask(taskId, { onSaved: (ids) => { savedTopIds = ids; } });
+      // Register before polling: later listing/auth failures must not lose the receipt.
+      input.onMovieSave?.(async () => {
+        if (!savedTopIds.size) return;
+        await this.assertWithinWriteScope(safeDirectoryId, "rollback movie transfer");
+        const ids = (await children()).filter(item => {
+          const id = idOf(item);
+          if (!canOwn(id)) return false;
+          // flattenMovie may already have removed the wrapper and lifted its files.
+          return savedTopIds.has(id) || (!isDirectory(item) && ownedFiles.has(id));
+        }).map(idOf);
+        if (ids.length) await this.client.deleteFiles(ids);
+      });
+      const completed = await this.client.pollTask(taskId, { onSaved: (ids) => {
+        for (const id of ids) {
+          if (canOwn(id)) savedTopIds.add(id);
+        }
+      } });
       if (completed) acquiredAt = new Date().toISOString();
     } catch (error) {
       // Auth failures must surface so the worker freezes the drive — never absorbed.
@@ -159,7 +206,7 @@ export class QuarkStorageExecutor implements StorageExecutor {
       providerMessage = error instanceof Error ? error.message : String(error);
     }
 
-    const after = await this.listVideoFiles(safeDirectoryId);
+    const after = providerMessage.startsWith("QUARK_SHARE_MISMATCH:") ? [] : await this.listVideoFiles(safeDirectoryId);
     const materializedFileIds = after.filter((f) => !before.has(f.id)).map((f) => f.id);
     const status: TransferStatus = providerMessage
       ? "failed"
@@ -169,13 +216,11 @@ export class QuarkStorageExecutor implements StorageExecutor {
 
     // A directory diff can include an unrelated upload. Retention is based
     // only on the new objects explicitly returned by this Quark save task.
-    const ownedFiles = new Set<string>();
-    if (acquiredAt && savedTopIds.length) {
+    if (savedTopIds.size) {
       try {
-        const verified = new Set(savedTopIds.filter((id) => !existingChildren.has(id)));
-        for (const child of await this.client.listItems({ directoryId: safeDirectoryId })) {
+        for (const child of await children()) {
           const id = idOf(child);
-          if (!id || !verified.has(id)) continue;
+          if (!id || !savedTopIds.has(id)) continue;
           if (isDirectory(child)) {
             for (const file of await this.listTree({ directoryId: id })) ownedFiles.add(file.providerFileId);
           } else {
@@ -196,7 +241,7 @@ export class QuarkStorageExecutor implements StorageExecutor {
         providerMessage ||
         (status === "no_target_change" ? "转存完成但目标目录未出现新视频" : ""),
       materializedFileIds,
-      ...(ownedFiles.size ? { quarkSaveReceipt: { fileIds: [...ownedFiles], acquiredAt } } : {}),
+      ...(acquiredAt && ownedFiles.size ? { quarkSaveReceipt: { fileIds: [...ownedFiles], acquiredAt } } : {}),
     };
     this.nextTransferNumber += 1;
     return attempt;

@@ -219,13 +219,12 @@ export class QuarkCookieClient {
         ["retry_index", String(i)],
       ]);
       const data = unwrap(response, "QUARK_TASK_FAILED");
-      if (numberValue(recordValue(data, "status")) === 2) {
-        if (opts?.onSaved) {
-          const ids = recordValue(recordValue(data, "save_as"), "save_as_top_fids") ?? recordValue(data, "save_as_top_fids");
-          opts.onSaved(Array.isArray(ids) ? ids.map(stringValue).filter(Boolean) : []);
-        }
-        return true;
+      // A partial receipt can precede a timeout or a failed final poll.
+      if (opts?.onSaved) {
+        const ids = recordValue(recordValue(data, "save_as"), "save_as_top_fids") ?? recordValue(data, "save_as_top_fids");
+        if (Array.isArray(ids)) opts.onSaved(ids.map(stringValue).filter(Boolean));
       }
+      if (numberValue(recordValue(data, "status")) === 2) return true;
       await this.sleepFn(this.pollDelayMs);
     }
     return false;

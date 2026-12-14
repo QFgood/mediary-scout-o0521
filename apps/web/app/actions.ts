@@ -703,10 +703,12 @@ export async function saveOmdbKeyAction(value: string | null): Promise<PushSetti
   assertNotDemo();
   try {
     const { getWorkflowRepository, getCurrentAccountId } = await import("../lib/workflow-runtime");
-    const { OMDB_SETTING, refreshDiscovery } = await import("../lib/omdb");
+    const { OMDB_SETTING, refreshDiscovery, normalizeOmdbKey } = await import("../lib/omdb");
     if (value === null || value.trim()) {
       const accountId = await getCurrentAccountId();
-      await getWorkflowRepository().setAccountSetting(accountId, OMDB_SETTING, value?.trim() ?? "");
+      const key = normalizeOmdbKey(value);
+      if ((value && !key) || key.includes("***")) return { success: false, message: "请提供有效的 OMDb API Key" };
+      await getWorkflowRepository().setAccountSetting(accountId, OMDB_SETTING, key);
       refreshDiscovery(accountId);
     }
     return { success: true };
