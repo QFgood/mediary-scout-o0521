@@ -30,3 +30,18 @@ it("persists a scoped OMDb secret, never returns it and rejects placeholder writ
     vi.unstubAllEnvs();
   }
 });
+
+it("normalizes pasted URLs on write, legacy read and environment fallback", async () => {
+  const { resolveOmdbKey, normalizeOmdbKey } = await import("../omdb");
+  const url = " http://www.omdbapi.com/?i=tt3896198&apikey=a1b2c3d4 ";
+  expect(normalizeOmdbKey("  My-Key ")).toBe("My-Key");
+  expect((await writeAgentConfig("url", { omdbApiKey: url })).ok).toBe(true);
+  expect(db.get("urlomdbApiKey")).toBe("a1b2c3d4");
+  expect((await writeAgentConfig("url", { omdbApiKey: "https://www.omdbapi.com/?i=12" })).ok).toBe(false);
+  expect(db.get("urlomdbApiKey")).toBe("a1b2c3d4");
+  expect(await resolveOmdbKey({ getSetting: async () => url })).toBe("a1b2c3d4");
+  vi.stubEnv("OMDB_API_KEY", url);
+  try {
+    expect(await resolveOmdbKey({ getSetting: async () => null })).toBe("a1b2c3d4");
+  } finally { vi.unstubAllEnvs(); }
+});

@@ -77,3 +77,12 @@ describe("native AniList movies", () => {
     expect((await deps.repository.listTrackedSeasonStates("acct_default"))[0]?.title.anilistStatus).toBe("FINISHED");
   });
 });
+
+it.each([
+  ["AniList HTTP 429", "AniList 请求频率受限，请稍等约 1 分钟后重试。"],
+  ["AniList 请求频率受限，请稍后重试。", "AniList 请求频率受限，请稍等约 1 分钟后重试。"],
+  ["socket disconnected", "暂时无法读取 AniList 作品上映状态，请稍后重试。"],
+])("reports reservation failures without assuming a movie: %s", async (reason, message) => {
+  mocks.details.mockRejectedValueOnce(new Error(reason));
+  await expect(runtime.reserveCandidate("anilist_anime_900")).resolves.toEqual({ status: "unsupported", message });
+});

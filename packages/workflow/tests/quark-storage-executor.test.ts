@@ -1,3 +1,5 @@
+import { MockLanguageModelV3 } from "ai/test";
+import { runMovieAcquisitionV2 } from "../src/movie-workflow-v2.js";
 import { describe, expect, it } from "vitest";
 import { QuarkStorageExecutor } from "../src/index.js";
 import type { ResourceCandidate } from "../src/index.js";
@@ -247,5 +249,139 @@ describe("QuarkStorageExecutor", () => {
       /SAFETY_VIOLATION/,
     );
     expect(calls.filter((c) => c.startsWith("deleteFiles:"))).toEqual([]);
+  });
+});
+
+const movieTarget = { title: "饥饿游戏：收获日出", aliases: ["Sunrise on the Reaping"], year: 2026 };
+const trial = (file_name: string, dir = false) => ({ fid: "new", share_fid_token: "t", file_name, dir, size: 500 });
+const transferMovie = {
+  workflowRunId: "movie", directoryId: "STAGE", candidate: shareCandidate("https://pan.quark.cn/s/abc123"), movieTarget,
+};
+
+describe("Quark movie trial saves", () => {
+  it.each(["极限职业.mkv", "H涩会 1-2合集", "饥饿游戏：收获日出 (1998).mp4"])("blocks %s before save", async name => {
+    const { client, calls } = makeFakeClient({ share: { items: [trial(name, !name.includes("."))] } });
+    const result = await quarkExecutor(client).transfer(transferMovie);
+    expect(result).toMatchObject({ status: "failed", providerMessage: expect.stringContaining("QUARK_SHARE_MISMATCH") });
+    expect(calls.filter(c => c.startsWith("saveShare"))).toHaveLength(0);
+  });
+
+  it.each(["HDTC中英双字.mkv", "4K", "REMUX", "正片", "Sunrise.on.the.Reaping.2026.mkv"])("allows %s", async name => {
+    const { client, calls } = makeFakeClient({ share: { items: [trial(name)] } });
+    await quarkExecutor(client).transfer(transferMovie);
+    expect(calls).toContain("saveShare:STAGE");
+  });
+
+  it("looks through an anonymous root folder", async () => {
+    const { client, calls } = makeFakeClient();
+    let first = true;
+    client.listShareDetail = async () => {
+      if (!first) return [trial("极限职业.mp4")];
+      first = false;
+      return [trial("4K", true)];
+    };
+    await quarkExecutor(client).transfer(transferMovie);
+    expect(calls).not.toContain("saveShare:STAGE");
+  });
+
+  it("can roll back a wrapper even if the post-save read fails", async () => {
+    const { client, files } = makeFakeClient({ share: { items: [trial("收获日出", true)] }, saveReceipt: ["new"] });
+    const list = client.listItems;
+    let failed = false;
+    client.listItems = async input => {
+      if (files.has("new") && !failed) { failed = true; throw new Error("offline"); }
+      return list(input);
+    };
+    let rollback: (() => Promise<void>) | undefined;
+    await expect(quarkExecutor(client).transfer({ ...transferMovie, movieTarget: { ...movieTarget, aliases: ["收获日出"] },
+      onMovieSave: fn => { rollback = fn; },
+    })).rejects.toThrow("offline");
+    await rollback!();
+    expect(files.has("new")).toBe(false);
+  });
+
+  it("reclaims only the lifted contents of a verified wrapper after flattenMovie", async () => {
+    const { client, files, calls } = makeFakeClient({
+      share: { items: [trial("Sunrise.on.the.Reaping", true)] }, saveReceipt: ["new"],
+    });
+    files.set("lifted", { fid: "lifted", file_name: "正片.mkv", pdir_fid: "new", dir: false, size: 500 });
+    const exec = quarkExecutor(client);
+    let rollback: (() => Promise<void>) | undefined;
+    await exec.transfer({ ...transferMovie, onMovieSave: fn => { rollback = fn; } });
+    await exec.moveFiles({ fileIds: ["lifted"], targetDirectoryId: "STAGE" });
+    await exec.removeDirectory("new");
+    files.set("mine", { fid: "mine", file_name: "个人.mkv", pdir_fid: "STAGE", dir: false, size: 500 });
+    await rollback!();
+    expect(calls.filter(c => c.startsWith("deleteFiles:"))).toEqual(["deleteFiles:new", "deleteFiles:lifted"]);
+    expect(files.has("mine")).toBe(true);
+  });
+
+  it("does not infer ownership from a directory diff when Quark omits the receipt", async () => {
+    const { client, calls } = makeFakeClient({ share: { items: [trial("正片.mkv")] } });
+    let rollback: (() => Promise<void>) | undefined;
+    await quarkExecutor(client).transfer({ ...transferMovie, onMovieSave: fn => { rollback = fn; } });
+    await rollback!();
+    expect(calls).toContain("saveShare:STAGE");
+    expect(calls.some(call => call.startsWith("deleteFiles:"))).toBe(false);
+  });
+
+  it.each(["unmarked", "unreported", "accepted", "replaced", "second"])("rolls back only receipt-owned, unconfirmed transfers (%s)", async mode => {
+    const share = { items: [trial("正片.mkv"), { ...trial("4K.mkv"), fid: "concurrent" }] };
+    const saveReceipt = ["old", "new", "ROOT", "STAGE"];
+    const { client, files, calls } = makeFakeClient({ share, saveReceipt });
+    const candidates = [transferMovie.candidate];
+    if (mode === "second") {
+      candidates.push({ ...shareCandidate("https://pan.quark.cn/s/second"), index: 1, title: "Movie 2020 4K", id: "cand_2" });
+      const poll = client.pollTask;
+      client.pollTask = async (id, options) => {
+        await poll(id, options);
+        share.items = [{ ...trial("Original.2020.4K.mkv"), fid: "better" }];
+        saveReceipt.splice(0, saveReceipt.length, "better");
+        return true;
+      };
+    }
+    files.set("old", { fid: "old", file_name: "old.mkv", dir: false, size: 500, pdir_fid: "STAGE" });
+    const replace = mode === "unreported" || mode === "replaced";
+    const accepted = mode === "accepted" || mode === "replaced";
+    const steps = [
+      ...(replace ? [{ tool: "rejectCurrentSource", args: { rejections: [{ episode: "MOVIE", fileIds: ["old"] }], reason: "错误版本" } }] : []),
+      { tool: "searchResources", args: { keyword: "Movie" } },
+      { tool: "transferCandidate", args: { candidateId: "s1-1", snapshotId: "s1" } },
+      ...(mode === "second" ? [{ tool: "transferCandidate", args: { candidateId: "s1-2", snapshotId: "s1" } }] : []),
+      ...(mode === "unmarked" ? [] : [{ tool: "markObtained", args: { codes: ["MOVIE"],
+        ...(mode === "second" ? { candidateId: "s1-2" } : {}),
+      } }]),
+      ...(mode === "replaced" ? [{ tool: "reportReplacement", args: { results: [{
+        episode: "MOVIE", outcome: "replaced", candidateId: "s1-1", fileIds: ["new"], note: "已核对",
+      }] } }] : []),
+      { tool: "finish", args: {} },
+    ];
+    const model = new MockLanguageModelV3({ doGenerate: async () => {
+      const step = steps.shift();
+      return {
+        content: step ? [{ type: "tool-call" as const, toolCallId: "call" + steps.length,
+          toolName: step.tool, input: JSON.stringify(step.args) }] : [{ type: "text" as const, text: "done" }],
+        finishReason: { unified: step ? "tool-calls" as const : "stop" as const, raw: "stop" },
+        usage: { inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+          outputTokens: { total: undefined, text: undefined, reasoning: undefined } }, warnings: [],
+      };
+    } });
+    const result = await runMovieAcquisitionV2({
+      title: { id: "tmdb_movie_7", title: "Movie", originalTitle: "Original", aliases: [], year: 2020, tmdbId: 7, type: "movie" },
+      storage: quarkExecutor(client), storageProvider: "quark", workflowRunId: "trial", moviesParentDirectoryId: "ROOT",
+      model, resourceProvider: { search: async ({ keyword }) => ({
+        id: "snap_1", provider: "pansou", keyword, candidates, createdAt: new Date().toISOString(),
+      }) },
+      ...(replace ? { priorObtained: true, userRequest: { requestedEpisodes: ["MOVIE"],
+        prompt: { messages: [{ body: "换源", episodeTags: ["MOVIE"], createdAt: new Date().toISOString() }], rejected: [], pending: [] },
+        rejectedStore: { list: async () => [], add: async () => undefined },
+      } } : {}),
+    });
+    expect(calls).toContain("saveShare:STAGE");
+    expect(files.has("new")).toBe(accepted);
+    if (mode === "second") expect(files.has("better")).toBe(true);
+    expect(files.has("old") && files.has("concurrent") && files.has("STAGE") && files.has("ROOT")).toBe(true);
+    expect(calls.filter(c => c.startsWith("deleteFiles:"))).toEqual(accepted ? [] : ["deleteFiles:new"]);
+    if (replace) expect(result.episodes[0]?.obtained).toBe(true);
   });
 });

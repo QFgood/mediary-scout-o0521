@@ -155,6 +155,16 @@ describe("QuarkCookieClient", () => {
     expect(calls).toBe(3);
   });
 
+  it("retains partial save receipts when the final poll times out", async () => {
+    const client = new QuarkCookieClient({
+      cookie: "__uid=u", sleep: async () => {},
+      fetchJson: async () => ({ code: 0, data: { status: 0, save_as: { save_as_top_fids: ["new"] } } }),
+    });
+    const saved: string[] = [];
+    expect(await client.pollTask("T1", { maxAttempts: 1, onSaved: ids => saved.push(...ids) })).toBe(false);
+    expect(saved).toEqual(["new"]);
+  });
+
   it("pollTask returns false if status never reaches 2 within maxAttempts", async () => {
     const client = new QuarkCookieClient({
       cookie: "__uid=u",

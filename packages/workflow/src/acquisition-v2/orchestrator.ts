@@ -1,3 +1,4 @@
+import { QuarkStorageExecutor } from "../quark-storage-executor.js";
 import { memoryTitleKey, type AgentMemory, type AgentMemoryStore } from "../agent-memory.js";
 import { buildReflectionDigest, runMemoryReflection } from "./agent-loop.js";
 import type { LanguageModel } from "ai";
@@ -271,7 +272,12 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     ...(rejectedSource ? { rejectedResources: { list: () => listRejected(), ...(strictRejected ? { strict: true } : {}) } } : {}),
     ...(linkNotes.size > 0 ? { linkHistory: linkNotes } : {}),
   });
+  const movieTarget = request.target.kind === "movie" &&
+    (request.storageProvider === "quark" || request.executor instanceof QuarkStorageExecutor)
+    ? request.target : undefined;
+  const quarkMovie = movieTarget !== undefined;
   const storage = new RealStorageV2({
+    ...(movieTarget ? { movieTarget } : {}),
     executor: request.executor,
     registry,
     workflowRunId: request.workflowRunId,
@@ -373,7 +379,8 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
       : { presearchRetryDelayMs: request.presearchRetryDelayMs }),
     ...(request.searchProfile === undefined ? {} : { searchProfile: request.searchProfile }),
     ...(memoryBinding ? { memory: memoryBinding } : {}),
-    ...(protectExisting ? { protectExistingFiles: true } : {}),
+    ...(protectExisting || quarkMovie ? { protectExistingFiles: true } : {}),
+    quarkMovie,
     ...(request.stagingRecovery ? { stagingListDepth: JANITOR_LIST_DEPTH } : {}),
     ...(rejectedSource
       ? {
@@ -532,7 +539,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   // Replace run (or protected existing files): record every file already in the target dirs
   // BEFORE anything can touch them. Not best-effort — the protection is the whole
   // safety story, so a failing listing fails the run.
-  if (userRequest || protectExisting) await sandbox.captureProtectedFiles();
+  if (userRequest || protectExisting || quarkMovie) await sandbox.captureProtectedFiles();
   const loadedMemory = await loadMemoryForRun(request, memoryBinding);
 
   // Pre-warm the raw snapshot (bare title) before building the task message. If the provider fails (network
@@ -707,6 +714,12 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
     }
     const attempted = storage.attempts().length > 0 || (await sandbox.hasTransferEvidence());
     throw attachTransferAttemptedOnThrow(error, attempted);
+  } finally {
+    // Old coverage (priorObtained) never authorizes keeping a trial replacement.
+    // Complete rollback before retention, so rejected files cannot be archived.
+    if (request.target.kind === "movie") {
+      await storage.rollbackMovies(sandbox.acceptedMovieCandidate(), ids => sandbox.recordMovieRollback(ids));
+    }
   }
   // Every requested/rejected episode the agent did not report becomes not_found
   // (stays 待换). After the loop — the content-filter recovery turn included.

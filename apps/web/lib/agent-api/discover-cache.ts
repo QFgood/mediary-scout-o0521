@@ -1,3 +1,4 @@
+import { isAniListRateLimit, isAniListTimeout } from "../anilist/errors";
 import { fetch as http } from "undici";
 import { z } from "zod";
 import { getAccountScopedSettings, getTmdbAccesses, getWorkflowRepository } from "../workflow-runtime";
@@ -15,7 +16,7 @@ const pageSize = 20;
 const animeVersion = 2;
 const card = z.object({ rank: z.number(), tmdbId: z.number().optional(), anilistId: z.number().optional() }).passthrough();
 const snapshot = z.object({
-  animeVersion: z.number().optional(),
+  animeVersion: z.number().optional(), partial: z.boolean().optional(),
   cycleDate: z.string(), expiresAt: z.string(), items: z.array(card).min(1), hasMore: z.boolean(),
 });
 type Snapshot = z.infer<typeof snapshot>;
@@ -46,7 +47,7 @@ function valid(data?: Snapshot) {
   return data && data.cycleDate === discoverWindow().cycleDate && Date.parse(data.expiresAt) > Date.now();
 }
 
-// Never write individual pages over a complete snapshot. The timestamp at start
+// Preserve a usable first anime page during rate limiting. The timestamp at start
 // also prevents a slower worker from replacing a newer refresh in another process.
 async function rebuild(account: string, category: Category, seed?: Seed) {
   const updated = new Date();
@@ -62,9 +63,20 @@ async function rebuild(account: string, category: Category, seed?: Seed) {
   }
   const items: Snapshot["items"] = [];
   let hasMore = true;
+  let partial = false;
   const seen = new Set<number>();
   for (let page = 1; page <= pages && hasMore; page++) {
-    const batch = seed?.page === page ? seed.feed : await source(account, category, page, true);
+    let batch: Feed;
+    try {
+      if (category === "anime" && page > 1 && seed?.page !== page) {
+        await new Promise(resolve => setTimeout(resolve, 1200));
+      }
+      batch = seed?.page === page ? seed.feed : await source(account, category, page, true);
+    } catch (error) {
+      if (category !== "anime" || !items.length || !(isAniListRateLimit(error) || isAniListTimeout(error))) throw error;
+      partial = true;
+      break;
+    }
     await batch.ready;
     if (!batch.items.length) throw new Error("Empty discovery page");
     hasMore = batch.hasMore;
@@ -78,7 +90,7 @@ async function rebuild(account: string, category: Category, seed?: Seed) {
     }
   }
   items.sort((a, b) => b.rank - a.rank);
-  const data = snapshot.parse({ cycleDate, expiresAt, items, hasMore, ...(category === "anime" ? { animeVersion } : {}) });
+  const data = snapshot.parse({ cycleDate, expiresAt, items, hasMore, ...(category === "anime" ? { animeVersion, partial } : {}) });
   await getWorkflowRepository().putDiscoverCache(account, category, JSON.stringify(data), cycleDate, updated.toISOString(), expiresAt);
   return data;
 }
@@ -106,14 +118,15 @@ export async function warmAccounts() {
 }
 
 export async function discoverFeed(account: string, category: Category, page: number, excluded: Set<string>, force: boolean) {
-  const cached = page <= pages ? await read(account, category) : undefined;
+  const snapshotData = page <= pages ? await read(account, category) : undefined;
+  const cached = snapshotData?.partial && page > 1 ? undefined : snapshotData;
   let feed: Feed | undefined;
   if (force || !cached) {
     // Cold start or explicit refresh: keep the interactive request bounded to one page.
     try {
       feed = await source(account, category, page, false, page <= pages ? new Set() : new Set(excluded));
       if (!feed.items.length && cached) feed = undefined;
-      if (feed && page <= pages) void warm(account, category, { page, feed }).catch(() => {});
+      if (feed && page <= pages && !(snapshotData?.partial && page > 1)) void warm(account, category, { page, feed }).catch(() => {});
     } catch (error) {
       if (!cached) throw error;
     }
@@ -121,7 +134,7 @@ export async function discoverFeed(account: string, category: Category, page: nu
   if (cached && !feed) {
     if (!valid(cached)) void warm(account, category).catch(() => {});
     const offset = (page - 1) * pageSize;
-    const end = page === pages ? cached.items.length : offset + pageSize;
+    const end = cached.partial || page === pages ? cached.items.length : offset + pageSize;
     feed = { items: cached.items.slice(offset, end), hasMore: cached.hasMore || cached.items.length > end };
   }
   if (!feed) throw new Error("No discovery data");

@@ -299,6 +299,7 @@ export interface TaskSandboxOptions {
    *  run (never deleted, moved, renamed or flattened away), without the replace
    *  tools. The sandbox has no file↔episode map, so it protects all of them. */
   protectExistingFiles?: boolean;
+  quarkMovie?: boolean;
   /** Listings of the staging directory use this maxDepth. A recovery sets
    *  JANITOR_LIST_DEPTH. Absent: the storage default (ordinary runs). */
   stagingListDepth?: number;
@@ -412,6 +413,9 @@ export class TaskSandbox {
   private transferAttempted = false;
   private readonly replace: TaskSandboxOptions["replace"];
   private readonly isRejected: TaskSandboxOptions["isRejected"];
+  private markedMovieCandidate: string | undefined;
+  private readonly quarkMovie: boolean;
+  private readonly protectedWrappers = new Set<string>();
   private readonly protectExistingFiles: boolean;
   private readonly stagingListDepth: number | undefined;
   /** Set once captureProtectedFiles has listed the target dirs (see assertRejectedFirst). */
@@ -484,6 +488,7 @@ export class TaskSandbox {
     this.replace = options.replace;
     this.isRejected = options.isRejected;
     this.linkOf = options.linkOf;
+    this.quarkMovie = options.quarkMovie === true;
     this.protectExistingFiles = options.protectExistingFiles === true;
     this.stagingListDepth = options.stagingListDepth;
   }
@@ -557,6 +562,19 @@ export class TaskSandbox {
       }
     }
     return files;
+  }
+
+  acceptedMovieCandidate(): string | undefined {
+    if (!this.countsAsObtained("MOVIE")) return;
+    if (!this.replace) return this.markedMovieCandidate;
+    for (const [id, episode] of this.fileBackedEpisode) {
+      if (episode === "MOVIE") return this.materializedBy.get(id);
+    }
+    return;
+  }
+
+  recordMovieRollback(ids: string[]): void {
+    this.markThrown(ids);
   }
 
   private markKept(fileIds: readonly string[]): void {
@@ -1300,6 +1318,7 @@ export class TaskSandbox {
    *  until reportReplacement records the episode replaced (see countsAsObtained). */
   async markObtained(input: {
     codes: string[];
+    candidateId?: string;
     subtitleFallback?: boolean;
     discardStaging?: boolean;
     finish?: boolean;
@@ -1314,6 +1333,16 @@ export class TaskSandbox {
           `SANDBOX_REPLACEMENT_NOT_LANDED: ${early.join(",")} — the user wants these replaced and nothing has landed this run; the OLD file does not count. Mark them only after the NEW file is in place`,
         );
       }
+    }
+    if (this.isMovieRun() && input.codes.includes("MOVIE") && !this.replace) {
+      const kept = [...this.succeededCandidates].filter(id => this.materializedFate(id).kept > 0);
+      if (input.candidateId && !kept.includes(input.candidateId)) {
+        throw new Error("SANDBOX_MOVIE_NOT_LANDED: select a candidate with a retained video");
+      }
+      if (this.quarkMovie && kept.length > 1 && !input.candidateId) {
+        throw new Error("SANDBOX_MOVIE_AMBIGUOUS: specify the verified candidateId: " + kept.join(", "));
+      }
+      this.markedMovieCandidate = input.candidateId ?? kept[0];
     }
     for (const code of input.codes) {
       this.obtainedCodes.add(code);
@@ -1388,7 +1417,7 @@ export class TaskSandbox {
       // 115 lists subdirectories recursively, parents before children. Removing a
       // wrapper deletes its subtree, so a nested path is already gone — removing it
       // next throws WRITE_SCOPE_VIOLATION on a movie dir that is already clean.
-      if (wrapper.path.includes("/")) continue;
+      if (wrapper.path.includes("/") || this.protectedWrappers.has(wrapper.id)) continue;
       if (protectedPaths.some((path) => path.startsWith(`${wrapper.path}/`))) continue;
       const prefix = `${wrapper.path}/`;
       if (unlifted.some((file) => file.path.startsWith(prefix))) continue;
@@ -1606,6 +1635,12 @@ export class TaskSandbox {
       for (const file of await this.listTreeOf(directoryId)) this.protectedFiles.set(file.id, { file, dirLabel });
     }
     if (this.movieDir !== undefined) {
+      // An empty old directory has no protected file paths to identify it.
+      if (this.quarkMovie) {
+        for (const dir of await this.storage.listSubdirectories({ directoryId: this.movieDir, maxDepth: 1 })) {
+          this.protectedWrappers.add(dir.id);
+        }
+      }
       for (const file of await this.listTreeOf(this.movieDir)) {
         this.protectedFiles.set(file.id, { file, dirLabel: "" });
       }

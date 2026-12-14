@@ -105,7 +105,7 @@ export async function runMovieAcquisitionV2(
     target: {
       kind: "movie",
       title: request.title.title,
-      aliases: request.title.aliases,
+      aliases: [...new Set([...request.title.aliases, request.title.originalTitle].filter(Boolean))],
       year: request.title.year ?? 0,
       qualityPreference: "4K",
       ...(request.title.tmdbId === null ? {} : { tmdbId: request.title.tmdbId }),

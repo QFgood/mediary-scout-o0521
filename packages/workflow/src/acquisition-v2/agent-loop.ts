@@ -221,11 +221,12 @@ export function buildSandboxToolSet(
       description:
         "Mark codes only after verifying the real video files are in place (MOVIE for a film). Movie fallback: subtitleFallback flags possible missing Chinese subtitles." +
         (recover ? " Keep unresolved staging files; use the separate finish tool." :
-          options.movie ? " Pass finish:true to finish in this call. Never discard staging on a movie." :
+          options.movie ? " If several videos landed, provide candidateId of the verified movie. Pass finish:true to finish in this call. Never discard staging on a movie." :
             " With full coverage, pass discardStaging:true and finish:true to clean staging and finish in this call.") +
         (sandbox.hasReplace?.() ? " Report every replacement before requesting finish." : ""),
       inputSchema: z.object({
         codes: z.array(z.string()),
+        ...(options.movie ? { candidateId: z.string().optional() } : {}),
         subtitleFallback: z.boolean().optional(),
         ...(!recover ? { finish: z.boolean().optional() } : {}),
         ...(!recover && !options.movie ? { discardStaging: z.boolean().optional() } : {}),

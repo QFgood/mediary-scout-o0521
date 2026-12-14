@@ -1,3 +1,4 @@
+import { isAniListRateLimit } from "./anilist/errors";
 import { finishPatrol, type PatrolCleanup } from "./patrol-digest";
 import { createHash, randomBytes } from "node:crypto";
 import { isAgentMemoryEnabled } from "./agent-memory-server";
@@ -1672,7 +1673,11 @@ export async function reserveCandidate(
       }
       movie = native.target;
       if (!animeReservation && !isMovieUnreleased(movie.title.releaseDate, new Date().toISOString(), movie.title.anilistStatus)) return { status: "unsupported", message: "该电影已上映，请刷新后直接获取。" };
-    } catch { return { status: "unsupported", message: "无法读取 AniList 电影上映状态，请稍后重试。" }; }
+    } catch (error) {
+      return { status: "unsupported", message: isAniListRateLimit(error)
+        ? "AniList 请求频率受限，请稍等约 1 分钟后重试。"
+        : "暂时无法读取 AniList 作品上映状态，请稍后重试。" };
+    }
   } else if (movieTmdbId !== null) movie = await movieTargetFromTmdbId(movieTmdbId, accountId);
   else return { status: "unsupported", message: "只有电影可以预定。" };
   if (!movie) {

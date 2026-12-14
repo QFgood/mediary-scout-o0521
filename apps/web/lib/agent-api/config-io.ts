@@ -1,4 +1,4 @@
-import { OMDB_SETTING, resolveOmdbKey, refreshDiscovery } from "../omdb";
+import { OMDB_SETTING, normalizeOmdbKey, resolveOmdbKey, refreshDiscovery } from "../omdb";
 import { parseNtfyConfig, resolveNtfyConfig, type NtfyConfig } from "@media-track/workflow";
 import {
   getWorkflowRepository,
@@ -262,7 +262,11 @@ export async function writeAgentConfig(
 
   if (input.omdbApiKey !== undefined) {
     try {
-      await setAccount(OMDB_SETTING, input.omdbApiKey.trim());
+      const key = normalizeOmdbKey(input.omdbApiKey);
+      if ((input.omdbApiKey.trim() && !key) || isMaskedPlaceholder(key)) {
+        return { ok: false, field: "omdbApiKey", message: "请提供有效的 OMDb API Key" };
+      }
+      await setAccount(OMDB_SETTING, key);
       updated.push("omdbApiKey");
     } catch {
       return { ok: false, field: "omdbApiKey", message: "OMDb 配置保存失败" };
