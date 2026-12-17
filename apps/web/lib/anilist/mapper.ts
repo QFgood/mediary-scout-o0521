@@ -62,7 +62,7 @@ export function mapAniListMedia(raw: unknown): AniListMetadata | null {
     aliases: [...new Set(titles)].filter((value) => value !== title),
     mediaType: media.format === "MOVIE" ? "movie" : "anime",
     year: media.startDate?.year ?? media.seasonYear,
-    ...(media.format === "MOVIE" ? { releaseDate: aniListReleaseDate(media.startDate) } : {}),
+    releaseDate: aniListReleaseDate(media.startDate),
     posterUrl: poster?.startsWith("https://") ? poster : null,
     overview: plainDescription(media.description),
     episodeCount: media.episodes, format: media.format, status: media.status,

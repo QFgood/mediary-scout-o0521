@@ -57,6 +57,7 @@ export function prepareNativeAniListTarget(media: AniListMetadata, now = Date.no
     season: {
       id: `${id}_s1`, mediaTitleId: id, seasonNumber: 1, status: "active", qualityPreference: "4K",
       storageDirectoryId: "", totalEpisodes: count, latestAiredEpisode: latest, latestAiredSource: knownSchedule ? "metadata" : "unknown",
+      ...(media.releaseDate ? { firstAirDate: media.releaseDate } : {}),
       broadcastSchedule: aniListBroadcastSchedule(media),
     },
     keyword: media.title.trim(),
@@ -76,7 +77,7 @@ export function prepareAniListSeriesSeason(chain: AniListSeriesChain, seasonNumb
       originalTitle: root.originalTitle, aliases: root.aliases, year: root.year ?? 0,
       anilistStatus: root.status ?? "UNKNOWN", posterPath: root.posterUrl, overview: root.overview },
     season: { ...result.target.season, id: `${id}_s${seasonNumber}`, mediaTitleId: id, seasonNumber,
-      metadataOrigin: { source: "anilist", anilistId: media.anilistId, title: media.title, aliases: media.aliases, year: media.year,
+      metadataOrigin: { source: "anilist", anilistId: media.anilistId, title: media.title, aliases: media.aliases, year: media.year, releaseDate: media.releaseDate ?? null,
         episodeCount: result.target.season.totalEpisodes, status: media.status ?? "UNKNOWN",
         evidenceUrl: `https://anilist.co/anime/${media.anilistId}` } },
     keyword: result.target.keyword,

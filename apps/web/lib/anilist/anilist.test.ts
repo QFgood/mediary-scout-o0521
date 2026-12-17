@@ -16,6 +16,9 @@ const rawMedia = {
 const pageResponse = () => Response.json({ data: { Page: { media: [rawMedia] } } });
 
 describe("AniList deterministic metadata translation", () => {
+  it("preserves a TV season premiere for the library", () => {
+    expect(mapAniListMedia({ ...rawMedia, startDate: { year: 2027, month: 4, day: 3 } })?.releaseDate).toBe("2027-04-03");
+  });
   it("keeps year-only movie dates unknown and only accepts complete valid release dates", () => {
     expect(mapAniListMedia({ ...rawMedia, format: "MOVIE" })?.releaseDate).toBeNull();
     expect(mapAniListMedia({ ...rawMedia, format: "MOVIE", startDate: { year: 2027, month: 10, day: 3 } })?.releaseDate).toBe("2027-10-03");
