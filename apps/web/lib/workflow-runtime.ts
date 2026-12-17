@@ -2298,7 +2298,7 @@ function seasonMetadataSync(): SeasonMetadataSync | undefined {
       if (native.target.season.latestAiredSource === "unknown") return null;
       const counts = { latestAiredEpisode: native.target.season.latestAiredEpisode, totalEpisodes: native.target.season.totalEpisodes };
       if (metadataOrigin) {
-        return { ...counts, metadataOrigin: { ...metadataOrigin, title: media.title, aliases: media.aliases, year: media.year,
+        return { ...counts, metadataOrigin: { ...metadataOrigin, title: media.title, aliases: media.aliases, year: media.year, releaseDate: media.releaseDate ?? null,
           episodeCount: counts.totalEpisodes, status: media.status ?? "UNKNOWN" } };
       }
       return { ...counts, title: native.target.title };

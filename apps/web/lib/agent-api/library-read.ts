@@ -1,9 +1,34 @@
-import { mediaCleanupSchedule, seasonReleaseStatus, trackedSeasonProgress, trackedWorkKey } from "@media-track/workflow";
+import { type TrackedSeasonState, episodeCode, mediaCleanupSchedule, seasonReleaseStatus, trackedSeasonProgress, trackedWorkKey } from "@media-track/workflow";
 import { connection, NextResponse, type NextRequest } from "next/server";
 import { getWorkflowRepository } from "../workflow-runtime";
 import { agentApiGuard } from "./guard";
 import { createWorkLookup, loadCleanupSettings } from "./library-completion";
 import { getOwnerAccountId } from "./owner";
+
+function releaseDateFor({ title, season, episodes }: TrackedSeasonState): string | null {
+  const origin = season.metadataOrigin;
+  const firstCode = episodeCode(season.seasonNumber, 1);
+  const first = Array.isArray(episodes) ? episodes.find((item) => item?.episodeCode === firstCode) : null;
+  // A shared series title may describe the premiere of a different AniList entry.
+  const ownTitle = season.seasonNumber <= 1 && (!origin || origin.anilistId === title.anilistId);
+  const dates = [
+    origin?.releaseDate,
+    first?.airDate,
+    season.firstAirDate,
+    title.seasonAirDates?.[season.seasonNumber],
+    ownTitle ? title.releaseDate : null,
+  ];
+  for (const raw of dates) {
+    if (typeof raw !== "string") continue;
+    const date = raw.trim();
+    if (/^[1-9]\d{3}$/.test(date)) return date;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+    const time = Date.parse(date);
+    if (Number.isFinite(time) && new Date(time).toISOString().startsWith(date)) return date;
+  }
+  const year = origin?.year ?? (ownTitle && (title.type === "movie" || title.anilistId) ? title.year : null);
+  return year && /^[1-9]\d{3}$/.test(String(year)) ? String(year) : null;
+}
 
 export async function readLibrary(request: NextRequest, id?: string) {
   await connection();
@@ -31,6 +56,7 @@ export async function readLibrary(request: NextRequest, id?: string) {
       const work = await lookup(state);
       return {
         ...mediaCleanupSchedule(work.completedAtForSeason(state), settings, now),
+        releaseDate: releaseDateFor(state),
         releaseStatus: work.releaseStatus,
         seasonReleaseStatus: seasonReleaseStatus(state, now),
         canManualCleanup: true,

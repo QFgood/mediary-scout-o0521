@@ -63,6 +63,41 @@ function openLegacySqlite() {
 afterEach(() => vi.restoreAllMocks());
 
 describe("library reads and completion backfill", () => {
+  it("returns movie dates, season premieres, season-only years and null for undated entries", async () => {
+    const { db, repository } = openLegacySqlite();
+    try {
+      db.prepare("DELETE FROM tracked_seasons WHERE id = 'orphan'").run();
+      db.prepare("UPDATE media_titles SET payload = ? WHERE id = 'film'").run(JSON.stringify({
+        type: "movie", title: "Film", tmdbId: 42, releaseDate: "2027-04-03",
+      }));
+      db.prepare("INSERT INTO media_titles (id, payload) VALUES ('series', ?)").run(JSON.stringify({
+        title: "Series", type: "anime", source: "anilist", anilistId: 10, tmdbId: null, year: 2009, releaseDate: "2009-04-01",
+      }));
+      const insert = db.prepare("INSERT INTO tracked_seasons (id, media_title_id, account_id, connected_storage_id, payload) VALUES (?, 'series', ?, ?, ?)");
+      for (const seasonNumber of [2, 3, 4]) {
+        insert.run("s" + seasonNumber, scope.accountId, scope.connectedStorageId, JSON.stringify({
+          seasonNumber, metadataOrigin: {
+            source: "anilist", anilistId: 10 + seasonNumber, year: 2027,
+            releaseDate: seasonNumber === 2 ? "2027-05-04" : null,
+          },
+        }));
+      }
+      db.prepare("INSERT INTO episode_states (tracked_season_id, connected_storage_id, episode_code, payload) VALUES ('s3', ?, 'S03E01', ?)").run(
+        scope.connectedStorageId, JSON.stringify({ episodeCode: "S03E01", airDate: "2027-07-01" }));
+      const response = await list(request("agent/library"));
+      expect(response.status).toBe(200);
+      expect((await response.json()).items).toEqual(expect.arrayContaining([
+        expect.objectContaining({ libraryId: "film-anchor", releaseDate: "2027-04-03" }),
+        expect.objectContaining({ libraryId: "s2", releaseDate: "2027-05-04" }),
+        expect.objectContaining({ libraryId: "s3", releaseDate: "2027-07-01" }),
+        expect.objectContaining({ libraryId: "s4", releaseDate: "2027" }),
+        expect.objectContaining({ libraryId: "empty-season", releaseDate: null }),
+      ]));
+    } finally {
+      repository.close();
+    }
+  });
+
   it("serves list and detail from an upgraded legacy SQLite schema even when writes are prohibited", async () => {
     const { db, repository } = openLegacySqlite();
     const log = vi.spyOn(console, "error").mockImplementation(() => {});

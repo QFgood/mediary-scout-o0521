@@ -119,6 +119,7 @@ export interface TrackedSeason {
     title: string;
     aliases: string[];
     year?: number | null;
+    releaseDate?: string | null;
     episodeCount: number;
     evidenceUrl: string;
     status?: string;
